@@ -32,6 +32,8 @@ pub enum SyncMessageV1 {
     // zstd-compressed, speedy-encoded ChangeV1 -- only ever sent to peers that
     // advertised support for it via BiPayload::V1::supports_compression
     CompressedChangeset(Vec<u8>),
+    GcControl(crate::gc::GcControlMsgV1),
+    MerkleSync(crate::gc::MerkleSyncMsgV1),
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Readable, Writable)]
@@ -79,6 +81,8 @@ pub enum SyncRejectionV1 {
     MaxConcurrencyReached,
     #[error("different cluster")]
     DifferentCluster,
+    #[error("stale gc frontier (expected epoch {expected_epoch})")]
+    StaleGcFrontier { expected_epoch: crate::gc::GcEpoch },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Writable, Serialize, Deserialize)]
@@ -89,6 +93,10 @@ pub struct SyncStateV1 {
     pub partial_need: HashMap<ActorId, HashMap<CrsqlDbVersion, Vec<RangeInclusive<CrsqlSeq>>>>,
     #[speedy(default_on_eof)]
     pub last_cleared_ts: Option<Timestamp>,
+    #[speedy(default_on_eof)]
+    pub gc_epoch: Option<crate::gc::GcEpoch>,
+    #[speedy(default_on_eof)]
+    pub gc_frontier_hash: Option<crate::gc::GcHash>,
 }
 
 // Keep the generated wire decoder separate from the validated public type. The
@@ -102,6 +110,10 @@ struct UnvalidatedSyncStateV1 {
     partial_need: HashMap<ActorId, HashMap<CrsqlDbVersion, Vec<RangeInclusive<CrsqlSeq>>>>,
     #[speedy(default_on_eof)]
     last_cleared_ts: Option<Timestamp>,
+    #[speedy(default_on_eof)]
+    gc_epoch: Option<crate::gc::GcEpoch>,
+    #[speedy(default_on_eof)]
+    gc_frontier_hash: Option<crate::gc::GcHash>,
 }
 
 impl<'a, C> Readable<'a, C> for SyncStateV1
@@ -112,6 +124,8 @@ where
         let state = UnvalidatedSyncStateV1::read_from(reader)?;
         let state = Self {
             actor_id: state.actor_id,
+            gc_epoch: state.gc_epoch,
+            gc_frontier_hash: state.gc_frontier_hash,
             heads: state.heads,
             need: state.need,
             partial_need: state.partial_need,

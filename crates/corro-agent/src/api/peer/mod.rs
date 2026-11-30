@@ -1094,6 +1094,27 @@ pub async fn parallel_sync(
                     };
                     trace!(%actor_id, self_actor_id = %agent.actor_id(), "read state payload: {their_sync_state:?}");
 
+                        if let (Some(their_epoch), Some(their_hash)) =
+        (their_sync_state.gc_epoch, their_sync_state.gc_frontier_hash)
+    {
+        if !agent.gc_state().matches_or_previous_hash(&their_hash) {
+            let local_epoch = agent.gc_state().current_frontier().epoch;
+            if local_epoch < their_epoch {
+                warn!(
+                    %actor_id,
+                    local_epoch,
+                    their_epoch,
+                    "detected stale local GC frontier during sync handshake; entering Admission Quarantine"
+                );
+                agent.gc_state().set_quarantined(true);
+            }
+            return Err(SyncRejectionV1::StaleGcFrontier {
+                expected_epoch: std::cmp::max(local_epoch, their_epoch),
+            }
+            .into());
+        }
+    }
+
                     match timeout(Duration::from_secs(2), read_sync_msg(&mut read)).instrument(info_span!("read_sync_clock")).await.map_err(SyncRecvError::from)??  {
                         Some(SyncMessage::V1(SyncMessageV1::Clock(ts))) => {
                             match agent.update_clock_with_timestamp(actor_id, ts) {
@@ -1405,6 +1426,14 @@ pub async fn parallel_sync(
                             warn!(%actor_id, "received sync compressed change unexpectedly, ignoring");
                             continue
                         },
+                                SyncMessage::V1(SyncMessageV1::GcControl(ctrl)) => {
+    debug!(%actor_id, ?ctrl, "received GC control message");
+    continue;
+}
+SyncMessage::V1(SyncMessageV1::MerkleSync(merkle_msg)) => {
+    debug!(%actor_id, ?merkle_msg, "received Merkle anti-entropy message");
+    continue;
+}
                     },
                 }
             }
@@ -1526,7 +1555,10 @@ pub async fn serve_sync(
         }
     };
 
-    let sync_state = generate_sync(bookie, agent.actor_id()).await;
+    let mut sync_state = generate_sync(bookie, agent.actor_id()).await;
+    let gc_frontier = agent.gc_state().current_frontier();
+    sync_state.gc_epoch = Some(gc_frontier.epoch);
+    sync_state.gc_frontier_hash = Some(gc_frontier.hash());
 
     // first, send the current sync state
     encode_write_sync_msg(
@@ -1700,6 +1732,14 @@ pub async fn serve_sync(
                             warn!(actor_id = %their_actor_id, "received sync compressed change unexpectedly, ignoring");
                             continue
                         },
+                                SyncMessage::V1(SyncMessageV1::GcControl(ctrl)) => {
+    debug!(actor_id = %their_actor_id, ?ctrl, "received GC control message");
+    continue;
+}
+SyncMessage::V1(SyncMessageV1::MerkleSync(merkle_msg)) => {
+    debug!(actor_id = %their_actor_id, ?merkle_msg, "received Merkle anti-entropy message");
+    continue;
+}
                     },
                 }
             }

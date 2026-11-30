@@ -838,3 +838,89 @@ healthy_root,
         Ok(())
     }
 }
+
+/// Removes a Base Snapshot row from its Merkle bucket right before a post-GC `UPDATE` or `DELETE`
+/// re-introduces clock metadata for that row. No-op if the row still had active clock metadata.
+pub fn evict_row_from_base_snapshot_if_needed(
+    tx: &Transaction,
+    table_name: &str,
+    pk_col_names: &[String],
+    non_pk_col_names: &[String],
+    pk_vals: &[SqliteValue],
+) -> Result<bool, GcStoreError> {
+    let pk_join_sql = pk_col_names
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("p.\"{c}\" = ?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+
+    let rusqlite_pks: Vec<&dyn rusqlite::ToSql> =
+        pk_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+
+    // Check if the row currently has any active clock entries
+    let has_active_clocks: bool = tx
+        .query_row(
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM \"{table_name}__crsql_pks\" p
+                    JOIN \"{table_name}__crsql_clock\" c ON c.key = p.__crsql_key
+                    WHERE {pk_join_sql}
+                )"
+            ),
+            rusqlite_pks.as_slice(),
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    if has_active_clocks {
+        // Row is NOT in the Base Snapshot; nothing to evict from Merkle tree
+        return Ok(false);
+    }
+
+    let all_cols_sql = pk_col_names
+        .iter()
+        .chain(non_pk_col_names.iter())
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let where_pk_sql = pk_col_names
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("\"{c}\" = ?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+
+    let existing_row: Option<Vec<SqliteValue>> = tx
+        .query_row(
+            &format!("SELECT {all_cols_sql} FROM \"{table_name}\" WHERE {where_pk_sql}"),
+            rusqlite_pks.as_slice(),
+            |row| {
+                let total = pk_col_names.len() + non_pk_col_names.len();
+                let mut vals = Vec::with_capacity(total);
+                for i in 0..total {
+                    vals.push(row.get::<_, SqliteValue>(i)?);
+                }
+                Ok(vals)
+            },
+        )
+        .optional()?;
+
+    let Some(all_vals) = existing_row else {
+        return Ok(false);
+    };
+
+    let (pks, non_pks) = all_vals.split_at(pk_col_names.len());
+    let bucket_id = pk_bucket_id(table_name, pks);
+    let old_leaf_hash = compute_row_leaf_hash(table_name, pks, non_pks);
+
+    let mut tree = load_table_merkle(tx, table_name)?;
+    tree.toggle_row(bucket_id, &old_leaf_hash);
+
+    let mut updates = HashMap::new();
+    updates.insert(bucket_id, (tree.leaves[bucket_id as usize], -1));
+    persist_bucket_updates(tx, table_name, &updates)?;
+
+    Ok(true)
+}

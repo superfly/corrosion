@@ -240,6 +240,64 @@ impl TableMerkleTree {
     }
 }
 
+use parking_lot::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Shared in-memory runtime state for Active GC & Admission Quarantine.
+pub struct GcRuntimeState {
+    quarantined: AtomicBool,
+    frontier: RwLock<GcFrontier>,
+    prev_frontier_hash: RwLock<Option<GcHash>>,
+}
+
+impl Default for GcRuntimeState {
+    fn default() -> Self {
+        Self {
+            quarantined: AtomicBool::new(false),
+            frontier: RwLock::new(GcFrontier::default()),
+            prev_frontier_hash: RwLock::new(None),
+        }
+    }
+}
+
+impl GcRuntimeState {
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
+    }
+
+    pub fn set_quarantined(&self, val: bool) {
+        self.quarantined.store(val, Ordering::Release);
+    }
+
+    pub fn current_frontier(&self) -> GcFrontier {
+        self.frontier.read().clone()
+    }
+
+    pub fn current_frontier_hash(&self) -> GcHash {
+        self.frontier.read().hash()
+    }
+
+    pub fn matches_or_previous_hash(&self, peer_hash: &GcHash) -> bool {
+        let current = self.frontier.read().hash();
+        if &current == peer_hash {
+            return true;
+        }
+        if let Some(prev) = *self.prev_frontier_hash.read() {
+            if &prev == peer_hash {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn advance_frontier(&self, new_frontier: GcFrontier) {
+        let mut curr = self.frontier.write();
+        let old_hash = curr.hash();
+        *self.prev_frontier_hash.write() = Some(old_hash);
+        *curr = new_frontier;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

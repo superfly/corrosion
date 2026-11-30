@@ -107,6 +107,7 @@ pub struct AgentInner {
     actor_id: ActorId,
     pool: SplitPool,
     config: ArcSwap<Config>,
+    gc_state: crate::gc::GcRuntimeState,
     gossip_addr: SocketAddr,
     external_addr: Option<SocketAddr>,
     api_addr: SocketAddr,
@@ -149,6 +150,7 @@ impl Agent {
             actor_id: config.actor_id,
             pool: config.pool,
             config: config.config,
+            gc_state: crate::gc::GcRuntimeState::default(),
             gossip_addr: config.gossip_addr,
             external_addr: config.external_addr,
             api_addr: config.api_addr,
@@ -347,6 +349,10 @@ impl Agent {
 
     pub fn member_id(&self) -> Option<MemberId> {
         self.0.config.load().gossip.member_id
+    }
+
+    pub fn gc_state(&self) -> &crate::gc::GcRuntimeState {
+        &self.0.gc_state
     }
 
     pub fn update_clock_with_timestamp(
