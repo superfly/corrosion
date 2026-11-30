@@ -1597,7 +1597,7 @@ pub async fn serve_sync(
     let (tx, mut rx) = mpsc::channel::<SyncMessage>(256);
 
     tokio::spawn(
-        process_sync(agent.pool().clone(), bookie.clone(), tx, rx_need)
+        process_sync(agent.pool().clone(), bookie.clone(), tx.clone(), rx_need)
             .instrument(info_span!("process_sync"))
             .inspect_err(|e| error!("could not process sync request: {e}")),
     );
@@ -1733,11 +1733,15 @@ pub async fn serve_sync(
                             continue
                         },
                                 SyncMessage::V1(SyncMessageV1::GcControl(ctrl)) => {
-    debug!(actor_id = %their_actor_id, ?ctrl, "received GC control message");
+    if let Some(reply) = crate::agent::gc_worker::handle_gc_control_msg(agent, ctrl).await {
+        let _ = tx.send(SyncMessage::V1(SyncMessageV1::GcControl(reply))).await;
+    }
     continue;
 }
 SyncMessage::V1(SyncMessageV1::MerkleSync(merkle_msg)) => {
-    debug!(actor_id = %their_actor_id, ?merkle_msg, "received Merkle anti-entropy message");
+    if let Some(reply) = crate::agent::gc_worker::handle_merkle_sync_msg(agent, merkle_msg).await {
+        let _ = tx.send(SyncMessage::V1(SyncMessageV1::MerkleSync(reply))).await;
+    }
     continue;
 }
                     },

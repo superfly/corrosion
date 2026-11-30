@@ -8,6 +8,7 @@ mod bi;
 mod bootstrap;
 mod error;
 pub mod gc_store;
+pub mod gc_worker;
 mod handlers;
 mod metrics;
 mod reaper;
