@@ -2612,4 +2612,97 @@ mod tests {
 
         Ok(())
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_stale_gc_frontier_triggers_quarantine_and_blocks_writes() -> eyre::Result<()> {
+        _ = tracing_subscriber::fmt::try_init();
+
+        let (tripwire, _tripwire_worker, _tripwire_tx) = Tripwire::new_simple();
+
+        // 1. Launch Healthy Node (ta1) and advance its GC frontier to epoch 1
+        let ta1 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+        let mut watermarks = std::collections::BTreeMap::new();
+        watermarks.insert(ta1.agent.actor_id(), CrsqlDbVersion(50));
+        let advanced_frontier = corro_types::gc::GcFrontier::new(1, watermarks);
+        ta1.agent.gc_state().advance_frontier(advanced_frontier);
+
+        // 2. Launch Stale Backup Node (ta2) still on epoch 0
+        let dir = tempfile::tempdir()?;
+        let (ta2_agent, _ta2_opts) = setup(
+            Config::builder()
+                .db_path(dir.path().join("corrosion.db").display().to_string())
+                .gossip_addr("127.0.0.1:0".parse()?)
+                .api_addr("127.0.0.1:0".parse()?)
+                .build()?,
+            tripwire,
+        )
+        .await?;
+
+        assert!(
+            !ta2_agent.gc_state().is_quarantined(),
+            "Node starts unquarantined before discovering peer frontier"
+        );
+
+        // 3. Attempt normal QUIC sync from ta2 -> ta1; handshake must reject with StaleGcFrontier
+        let members = vec![(ta1.agent.actor_id(), ta1.agent.gossip_addr())];
+        let sync_res = parallel_sync(
+            &ta2_agent,
+            &_ta2_opts.transport,
+            members,
+            Default::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                sync_res,
+                Err(SyncError::Rejection(SyncRejectionV1::StaleGcFrontier {
+                    expected_epoch: 1
+                }))
+            ),
+            "Expected StaleGcFrontier rejection, got: {sync_res:?}"
+        );
+
+        // 4. Verify ta2 automatically entered Admission Quarantine
+        assert!(
+            ta2_agent.gc_state().is_quarantined(),
+            "Stale node must enter Admission Quarantine immediately upon handshake mismatch"
+        );
+
+        // 5. Verify public HTTP write endpoint rejects writes with 503 Service Unavailable during quarantine
+        let (status_code, body) = api_v1_transactions(
+            Extension(ta2_agent.clone()),
+            axum::extract::Query(TimeoutParams { timeout: None }),
+            axum::Json(vec![Statement::WithParams(
+                "INSERT INTO testsblob (id, text) VALUES (?, ?)".into(),
+                vec!["blocked-id".into(), "should-fail".into()],
+            )]),
+        )
+        .await;
+        assert_eq!(
+            status_code,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Quarantined node must reject local writes with 503: {body:?}"
+        );
+
+        // 6. Simulate Merkle reconciliation completion: lift quarantine and advance frontier
+        ta2_agent
+            .gc_state()
+            .advance_frontier(ta1.agent.gc_state().current_frontier());
+        ta2_agent.gc_state().set_quarantined(false);
+
+        // 7. Subsequent QUIC sync now succeeds cleanly
+        let members = vec![(ta1.agent.actor_id(), ta1.agent.gossip_addr())];
+        let sync_ok = parallel_sync(
+            &ta2_agent,
+            &_ta2_opts.transport,
+            members,
+            Default::default(),
+        )
+        .await;
+        assert!(
+            sync_ok.is_ok(),
+            "Sync must succeed once frontiers converge: {sync_ok:?}"
+        );
+
+        Ok(())
+    }
 }

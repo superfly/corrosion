@@ -712,7 +712,7 @@ mod tests {
 
         // 3. Capture backup node's pre-offline version in `healthy_frontier` (simulating cluster knowledge K_n),
         //    then backup node wakes up stale and receives a new local write (row 99) above the frontier!
-        let (backup_site_id, mut healthy_frontier) = {
+        let (backup_site_id, healthy_frontier) = {
             let mut conn = backup_pool.write_priority().await?;
             block_in_place(|| {
                 let sid: ActorId = conn.query_row("SELECT crsql_site_id()", [], |r| r.get(0))?;

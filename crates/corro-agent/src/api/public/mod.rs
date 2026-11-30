@@ -214,6 +214,19 @@ pub async fn api_v1_transactions(
     axum::extract::Json(statements): axum::extract::Json<Vec<Statement>>,
 ) -> (StatusCode, axum::Json<ExecResponse>) {
     let actor_id = agent.actor_id().to_string();
+    if agent.gc_state().is_quarantined() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(ExecResponse {
+                results: vec![ExecResult::Error {
+                    error: "node is in GC admission quarantine reconciling base snapshot".into(),
+                }],
+                time: 0.0,
+                version: None,
+                actor_id: Some(agent.actor_id().to_string()),
+            }),
+        );
+    }
     if statements.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
