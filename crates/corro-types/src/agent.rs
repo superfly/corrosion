@@ -494,6 +494,27 @@ fn init_migration(tx: &Transaction) -> rusqlite::Result<()> {
 
                 PRIMARY KEY (actor_id, start)
             ) WITHOUT ROWID;
+
+            -- Active GC consensus state and committed frontier
+            CREATE TABLE IF NOT EXISTS __corro_gc_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                current_epoch INTEGER NOT NULL DEFAULT 0,
+                committed_frontier BLOB NOT NULL,
+                committed_frontier_hash BLOB NOT NULL,
+                pending_epoch INTEGER,
+                pending_frontier BLOB,
+                pending_expires_at INTEGER
+            ) WITHOUT ROWID;
+
+            -- Hexary Merkle Trie leaf buckets per replicated table (Base Snapshot fingerprint)
+            CREATE TABLE IF NOT EXISTS __corro_gc_merkle (
+                table_name TEXT NOT NULL,
+                bucket_id INTEGER NOT NULL,
+                bucket_hash BLOB NOT NULL,
+                row_count INTEGER NOT NULL DEFAULT 0,
+
+                PRIMARY KEY (table_name, bucket_id)
+            ) WITHOUT ROWID;
         "#,
     )?;
 

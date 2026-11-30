@@ -7,6 +7,7 @@
 mod bi;
 mod bootstrap;
 mod error;
+pub mod gc_store;
 mod handlers;
 mod metrics;
 mod reaper;
