@@ -218,10 +218,23 @@ async fn run_active_gc_cycle(agent: &Agent, transport: &Transport) -> eyre::Resu
     let is_leader = min_peer_id.map_or(true, |min_peer| agent.actor_id() < min_peer);
 
     if is_leader {
-        let local_knowledge = {
+        let mut local_knowledge = {
             let conn = agent.pool().read().await?;
             block_in_place(|| query_local_knowledge(&conn))?
         };
+        // Also include our own local crsql_db_version()!
+        {
+            let conn = agent.pool().read().await?;
+            let own_ver: u64 =
+                block_in_place(|| conn.query_row("SELECT crsql_db_version()", [], |r| r.get(0)))
+                    .unwrap_or(0);
+            if own_ver > 0 {
+                local_knowledge
+                    .entry(agent.actor_id())
+                    .and_modify(|v| *v = CrsqlDbVersion(v.0.max(own_ver)))
+                    .or_insert(CrsqlDbVersion(own_ver));
+            }
+        }
 
         let age_bounded: BTreeMap<ActorId, CrsqlDbVersion> = {
             let conn = agent.pool().read().await?;
