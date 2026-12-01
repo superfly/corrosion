@@ -8,6 +8,7 @@ pub mod change;
 pub mod channel;
 pub mod compress;
 pub mod config;
+pub mod delta;
 pub mod gauge;
 pub mod members;
 pub mod metrics_tracker;
