@@ -10,7 +10,7 @@ use corro_types::{
     agent::Agent,
     base::CrsqlDbVersion,
     broadcast::{BiPayload, BiPayloadV1},
-    gc::{GcControlMsgV1, GcFrontier, MerkleSyncMsgV1, MERKLE_BUCKET_COUNT},
+    gc::{GcControlMsgV1, GcFrontier, MerkleSyncMsgV1, WireSnapshotRow, MERKLE_BUCKET_COUNT},
     schema::Schema,
     sync::{SyncMessage, SyncMessageV1, SyncTraceContextV1},
 };
@@ -22,9 +22,9 @@ use tripwire::{Outcome, PreemptibleFutureExt, Tripwire};
 
 use crate::{
     agent::gc_store::{
-        commit_pending_proposal, load_or_init_frontier, load_table_merkle, query_local_knowledge,
-        reconcile_bucket_snapshot, store_pending_proposal, sweep_table_under_frontier,
-        BaseSnapshotRow,
+        commit_pending_proposal, extract_bucket_snapshot_rows, load_or_init_frontier,
+        load_table_merkle, query_local_knowledge, reconcile_bucket_snapshot,
+        store_pending_proposal, sweep_table_under_frontier, BaseSnapshotRow,
     },
     api::peer::{encode_write_bipayload_msg, read_sync_msg},
     transport::Transport,
@@ -447,25 +447,58 @@ async fn run_quarantine_reconciliation(agent: &Agent, transport: &Transport) -> 
                 for (offset, peer_leaf) in leaf_hashes.iter().enumerate() {
                     let bucket_id = ((prefix_idx as u16) << 8) | (offset as u16);
                     if &local_tree.leaves[bucket_id as usize] != peer_leaf {
-                        let empty_rows: Vec<BaseSnapshotRow> = Vec::new();
-                        let frontier = agent.gc_state().current_frontier();
-                        let local_id = agent.actor_id();
-                        let mut conn = agent.pool().write_priority().await?;
-                        block_in_place(|| {
-                            let tx = conn.immediate_transaction()?;
-                            reconcile_bucket_snapshot(
-                                &tx,
-                                table_name,
-                                pk_cols,
-                                non_pk_cols,
-                                &local_id,
-                                &frontier,
-                                bucket_id,
-                                &empty_rows,
-                            )?;
-                            tx.commit()?;
-                            Ok::<_, crate::agent::gc_store::GcStoreError>(())
-                        })?;
+                        if &local_tree.leaves[bucket_id as usize] != peer_leaf {
+                            let rows_reply = send_gc_rpc(
+                                agent,
+                                transport,
+                                peer_addr,
+                                SyncMessageV1::MerkleSync(MerkleSyncMsgV1::BucketRowsRequest {
+                                    table_name: table_name.clone(),
+                                    bucket_id,
+                                }),
+                            )
+                            .await?;
+
+                            if let Some(SyncMessageV1::MerkleSync(
+                                MerkleSyncMsgV1::BucketRowsResponse {
+                                    rows,
+                                    frontier: peer_frontier,
+                                    ..
+                                },
+                            )) = rows_reply
+                            {
+                                let peer_rows: Vec<BaseSnapshotRow> = rows
+                                    .into_iter()
+                                    .map(|wr| BaseSnapshotRow {
+                                        pk_vals: wr.pk_vals.into_iter().map(Into::into).collect(),
+                                        non_pk_vals: wr
+                                            .non_pk_vals
+                                            .into_iter()
+                                            .map(Into::into)
+                                            .collect(),
+                                    })
+                                    .collect();
+
+                                let local_id = agent.actor_id();
+                                let mut conn = agent.pool().write_priority().await?;
+                                block_in_place(|| {
+                                    let tx = conn.immediate_transaction()?;
+                                    reconcile_bucket_snapshot(
+                                        &tx,
+                                        table_name,
+                                        pk_cols,
+                                        non_pk_cols,
+                                        &local_id,
+                                        &peer_frontier,
+                                        bucket_id,
+                                        &peer_rows,
+                                    )?;
+                                    tx.commit()?;
+                                    Ok::<_, crate::agent::gc_store::GcStoreError>(())
+                                })?;
+                                agent.gc_state().advance_frontier(peer_frontier);
+                            }
+                        }
                     }
                 }
             }
@@ -527,6 +560,35 @@ pub async fn handle_merkle_sync_msg(
     msg: MerkleSyncMsgV1,
 ) -> Option<MerkleSyncMsgV1> {
     match msg {
+        MerkleSyncMsgV1::BucketRowsRequest {
+            table_name,
+            bucket_id,
+        } => {
+            let (pk_cols, non_pk_cols) = {
+                let schema = agent.schema().read();
+                extract_table_columns(&schema, &table_name)?
+            };
+            let conn = agent.pool().read().await.ok()?;
+            let rows = block_in_place(|| {
+                extract_bucket_snapshot_rows(&conn, &table_name, &pk_cols, &non_pk_cols, bucket_id)
+            })
+            .ok()?;
+
+            let wire_rows = rows
+                .into_iter()
+                .map(|r| WireSnapshotRow {
+                    pk_vals: r.pk_vals.iter().map(Into::into).collect(),
+                    non_pk_vals: r.non_pk_vals.iter().map(Into::into).collect(),
+                })
+                .collect();
+
+            Some(MerkleSyncMsgV1::BucketRowsResponse {
+                table_name,
+                bucket_id,
+                rows: wire_rows,
+                frontier: agent.gc_state().current_frontier(),
+            })
+        }
         MerkleSyncMsgV1::TreeSummaryRequest { table_name, .. } => {
             let conn = agent.pool().read().await.ok()?;
             let tree = block_in_place(|| load_table_merkle(&conn, &table_name)).ok()?;

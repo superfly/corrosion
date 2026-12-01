@@ -837,6 +837,88 @@ healthy_root,
         })?;
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_post_gc_row_mutation_evicts_from_merkle_bucket() -> eyre::Result<()> {
+        let tmpdir = tempdir()?;
+        let pool = setup_crr_db(tmpdir.path().join("post_gc.db")).await?;
+
+        let pk_cols = vec!["id".to_string()];
+        let non_pk_cols = vec!["name".to_string()];
+
+        // 1. Insert row 1 and sweep it into the Base Snapshot via Active GC
+        {
+            let mut conn = pool.write_priority().await?;
+            block_in_place(|| {
+                {
+                    let tx = conn.immediate_transaction()?;
+                    tx.execute("INSERT INTO services (id, name) VALUES (1, 'v1')", [])?;
+                    tx.commit()?;
+                }
+                let tx = conn.immediate_transaction()?;
+                let site_id: ActorId = tx.query_row("SELECT crsql_site_id()", [], |r| r.get(0))?;
+                let max_ver: u64 = tx.query_row("SELECT crsql_db_version()", [], |r| r.get(0))?;
+
+                let mut watermarks = BTreeMap::new();
+                watermarks.insert(site_id, CrsqlDbVersion(max_ver + 1));
+                let frontier = GcFrontier::new(1, watermarks);
+
+                store_pending_proposal(&tx, &frontier, 9_999_999_999)?;
+                commit_pending_proposal(&tx, 1, &frontier.hash(), 1_000)?;
+                let (_del, promoted) = sweep_table_under_frontier(
+                    &tx,
+                    "services",
+                    &pk_cols,
+                    &non_pk_cols,
+                    &site_id,
+                    &frontier,
+                    100,
+                )?;
+                assert_eq!(promoted, 1);
+                tx.commit()?;
+                Ok::<_, eyre::Error>(())
+            })?;
+        }
+
+        let bucket_id = pk_bucket_id("services", &[SqliteValue::Integer(1)]);
+        {
+            let conn = pool.read().await?;
+            let tree = block_in_place(|| load_table_merkle(&conn, "services"))?;
+            assert_ne!(
+                tree.leaves[bucket_id as usize], [0u8; 32],
+                "Row 1 must be in Merkle bucket after GC"
+            );
+        }
+
+        // 2. Mutate row 1 post-GC and recompute bucket: row re-enters clock tracking and leaves Base Snapshot
+        {
+            let mut conn = pool.write_priority().await?;
+            block_in_place(|| {
+                let tx = conn.immediate_transaction()?;
+                tx.execute("UPDATE services SET name = 'v2' WHERE id = 1", [])?;
+                recompute_bucket_from_local_snapshot(
+                    &tx,
+                    "services",
+                    &pk_cols,
+                    &non_pk_cols,
+                    bucket_id,
+                )?;
+                tx.commit()?;
+                Ok::<_, eyre::Error>(())
+            })?;
+        }
+
+        {
+            let conn = pool.read().await?;
+            let tree = block_in_place(|| load_table_merkle(&conn, "services"))?;
+            assert_eq!(
+                tree.leaves[bucket_id as usize], [0u8; 32],
+                "Mutated post-GC row must be evicted from Base Snapshot Merkle bucket"
+            );
+        }
+
+        Ok(())
+    }
 }
 
 /// Removes a Base Snapshot row from its Merkle bucket right before a post-GC `UPDATE` or `DELETE`
@@ -923,4 +1005,110 @@ pub fn evict_row_from_base_snapshot_if_needed(
     persist_bucket_updates(tx, table_name, &updates)?;
 
     Ok(true)
+}
+
+/// Recomputes and persists the exact Merkle bucket hash for `bucket_id` from all current
+/// Base Snapshot rows (rows with zero remaining `*_clock` entries) in `table_name`.
+pub fn recompute_bucket_from_local_snapshot(
+    conn: &Connection,
+    table_name: &str,
+    pk_col_names: &[String],
+    non_pk_col_names: &[String],
+    bucket_id: u16,
+) -> Result<GcHash, GcStoreError> {
+    let rows =
+        extract_bucket_snapshot_rows(conn, table_name, pk_col_names, non_pk_col_names, bucket_id)?;
+    let mut bucket_hash = [0u8; 32];
+    for row in &rows {
+        let leaf = compute_row_leaf_hash(table_name, &row.pk_vals, &row.non_pk_vals);
+        for (b, r) in bucket_hash.iter_mut().zip(leaf.iter()) {
+            *b ^= *r;
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO __corro_gc_merkle (table_name, bucket_id, bucket_hash, row_count)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(table_name, bucket_id) DO UPDATE SET
+            bucket_hash = excluded.bucket_hash,
+            row_count = excluded.row_count",
+        params![
+            table_name,
+            bucket_id,
+            bucket_hash.as_slice(),
+            rows.len() as i64
+        ],
+    )?;
+
+    Ok(bucket_hash)
+}
+
+/// Post-mutation hook: checks if any replicated table currently has Base Snapshot rows in
+/// `__corro_gc_merkle` and refreshes buckets for rows modified in the current transaction.
+pub fn sync_merkle_after_tx(
+    conn: &Connection,
+    schema: &corro_types::schema::Schema,
+) -> Result<(), GcStoreError> {
+    let has_merkle: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM __corro_gc_merkle WHERE row_count > 0)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    if !has_merkle {
+        return Ok(());
+    }
+
+    // Query tables and packed PKs touched in this transaction via `crsql_changes`
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT \"table\", pk FROM crsql_changes WHERE db_version = crsql_db_version()",
+    )?;
+    let touched: Vec<(String, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if touched.is_empty() {
+        return Ok(());
+    }
+
+    let mut refreshed = std::collections::HashSet::new();
+    for (table_name, packed_pk) in touched {
+        let Some(tbl) = schema.tables.get(&table_name) else {
+            continue;
+        };
+
+        let mut pk_cols: Vec<(usize, String)> = tbl
+            .pk
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| (idx, col.to_string()))
+            .collect();
+        pk_cols.sort_by_key(|(idx, _)| *idx);
+        let pk_names: Vec<String> = pk_cols.into_iter().map(|(_, n)| n).collect();
+
+        let non_pk_names: Vec<String> = tbl
+            .columns
+            .keys()
+            .filter(|c| !pk_names.iter().any(|pk| pk == c.as_str()))
+            .map(|c| c.to_string())
+            .collect();
+
+        if let Ok(pk_refs) = corro_types::pubsub::unpack_columns(&packed_pk) {
+            let pk_vals: Vec<SqliteValue> = pk_refs.into_iter().map(|r| r.to_owned()).collect();
+            let bucket_id = pk_bucket_id(&table_name, &pk_vals);
+            if refreshed.insert((table_name.clone(), bucket_id)) {
+                recompute_bucket_from_local_snapshot(
+                    conn,
+                    &table_name,
+                    &pk_names,
+                    &non_pk_names,
+                    bucket_id,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
 }

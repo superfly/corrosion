@@ -103,7 +103,7 @@ pub enum GcControlMsgV1 {
 }
 
 /// Anti-entropy messages for reconciling divergent Base Snapshots via the Hexary Merkle Trie.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Readable, Writable)]
+#[derive(Debug, Clone, PartialEq, Readable, Writable)]
 pub enum MerkleSyncMsgV1 {
     TreeSummaryRequest {
         table_name: String,
@@ -123,6 +123,57 @@ pub enum MerkleSyncMsgV1 {
         prefix_index: u8,
         leaf_hashes: Vec<GcHash>,
     },
+    BucketRowsRequest {
+        table_name: String,
+        bucket_id: u16,
+    },
+    BucketRowsResponse {
+        table_name: String,
+        bucket_id: u16,
+        rows: Vec<WireSnapshotRow>,
+        frontier: GcFrontier,
+    },
+}
+
+/// Wire-serializable representation of `SqliteValue` for `speedy` transport.
+#[derive(Debug, Clone, PartialEq, Readable, Writable)]
+pub enum WireSqliteValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl From<&SqliteValue> for WireSqliteValue {
+    fn from(val: &SqliteValue) -> Self {
+        match val {
+            SqliteValue::Null => Self::Null,
+            SqliteValue::Integer(i) => Self::Integer(*i),
+            SqliteValue::Real(r) => Self::Real(r.0),
+            SqliteValue::Text(s) => Self::Text(s.to_string()),
+            SqliteValue::Blob(b) => Self::Blob(b.to_vec()),
+        }
+    }
+}
+
+impl From<WireSqliteValue> for SqliteValue {
+    fn from(val: WireSqliteValue) -> Self {
+        match val {
+            WireSqliteValue::Null => SqliteValue::Null,
+            WireSqliteValue::Integer(i) => SqliteValue::Integer(i),
+            WireSqliteValue::Real(f) => SqliteValue::Real(corro_api_types::Real(f)),
+            WireSqliteValue::Text(s) => SqliteValue::Text(s.into()),
+            WireSqliteValue::Blob(b) => SqliteValue::Blob(b.into()),
+        }
+    }
+}
+
+/// Wire-serializable Base Snapshot row transferred during Merkle anti-entropy.
+#[derive(Debug, Clone, PartialEq, Readable, Writable)]
+pub struct WireSnapshotRow {
+    pub pk_vals: Vec<WireSqliteValue>,
+    pub non_pk_vals: Vec<WireSqliteValue>,
 }
 
 /// Canonical deterministic encoding of a `SqliteValue` so row hashes match across architectures.
