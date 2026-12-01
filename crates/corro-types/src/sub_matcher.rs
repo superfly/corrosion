@@ -1,9 +1,31 @@
-use corro_types::delta::{DeltaOp, RowDelta, TxDelta};
+use crate::delta::{DeltaOp, RowDelta, TxDelta};
 use rusqlite::types::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub type PrimaryKey = Vec<Value>;
+/// Hashable representation of SQLite `Value` suitable for `HashMap` primary keys.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeyValue {
+    Null,
+    Integer(i64),
+    RealBits(u64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl From<&Value> for KeyValue {
+    fn from(v: &Value) -> Self {
+        match v {
+            Value::Null => KeyValue::Null,
+            Value::Integer(i) => KeyValue::Integer(*i),
+            Value::Real(f) => KeyValue::RealBits(f.to_bits()),
+            Value::Text(s) => KeyValue::Text(s.clone()),
+            Value::Blob(b) => KeyValue::Blob(b.clone()),
+        }
+    }
+}
+
+pub type PrimaryKey = Vec<KeyValue>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SubEvent {
@@ -27,14 +49,16 @@ pub trait RowPredicate: Send + Sync {
 }
 
 /// Fast-path in-memory subscription matcher for single-table queries.
-/// Eliminates per-subscription SQLite DBs and main-DB reconciliation queries.
+/// Maintains full row state from session deltas so partial `UPDATE`s never hit the main DB.
 pub struct SingleTableMatcher {
     table: Arc<str>,
     pk_indices: Vec<usize>,
     projected_indices: Vec<usize>,
     predicate: Arc<dyn RowPredicate>,
-    /// Tracks only rows that currently match the subscription predicate.
-    matched_rows: HashMap<PrimaryKey, Vec<Value>>,
+    /// Full row image for all rows in the monitored table, updated incrementally from session deltas.
+    known_rows: HashMap<PrimaryKey, Vec<Value>>,
+    /// Set of primary keys currently matching this subscription's predicate.
+    matched_pks: HashSet<PrimaryKey>,
 }
 
 impl SingleTableMatcher {
@@ -45,12 +69,15 @@ impl SingleTableMatcher {
         predicate: Arc<dyn RowPredicate>,
         initial_snapshot: Vec<Vec<Value>>,
     ) -> Self {
-        let mut matched_rows = HashMap::with_capacity(initial_snapshot.len());
+        let mut known_rows = HashMap::with_capacity(initial_snapshot.len());
+        let mut matched_pks = HashSet::new();
+
         for row in initial_snapshot {
+            let pk = Self::extract_pk(&pk_indices, &row);
             if predicate.eval(&row) {
-                let pk = Self::extract_pk(&pk_indices, &row);
-                matched_rows.insert(pk, row);
+                matched_pks.insert(pk.clone());
             }
+            known_rows.insert(pk, row);
         }
 
         Self {
@@ -58,7 +85,8 @@ impl SingleTableMatcher {
             pk_indices,
             projected_indices,
             predicate,
-            matched_rows,
+            known_rows,
+            matched_pks,
         }
     }
 
@@ -96,33 +124,25 @@ impl SingleTableMatcher {
             .collect()
     }
 
-    /// Merges two consecutive events for the same primary key within a single transaction.
     fn coalesce_events(first: SubEvent, second: SubEvent) -> Option<SubEvent> {
         match (first, second) {
-            // Inserted and then updated in the same tx -> net New with latest projection.
             (SubEvent::New { pk, .. }, SubEvent::Update { projected, .. }) => {
                 Some(SubEvent::New { pk, projected })
             }
-            // Inserted and then deleted in the same tx -> no-op for the subscriber.
             (SubEvent::New { .. }, SubEvent::Remove { .. }) => None,
-            // Updated multiple times in the same tx -> net Update with latest projection.
             (SubEvent::Update { pk, .. }, SubEvent::Update { projected, .. }) => {
                 Some(SubEvent::Update { pk, projected })
             }
-            // Updated and then deleted in the same tx -> net Remove with the original projection.
             (SubEvent::Update { pk, projected }, SubEvent::Remove { .. }) => {
                 Some(SubEvent::Remove { pk, projected })
             }
-            // Deleted and re-inserted (e.g., INSERT OR REPLACE) -> net Update with new projection.
             (SubEvent::Remove { pk, .. }, SubEvent::New { projected, .. }) => {
                 Some(SubEvent::Update { pk, projected })
             }
-            // Fallback for unexpected sequences: keep the latest event.
             (_, latest) => Some(latest),
         }
     }
 
-    /// Processes a single row delta and emits a `SubEvent` if the subscription state changes.
     pub fn apply_delta(&mut self, delta: &RowDelta) -> Option<SubEvent> {
         if delta.table != self.table {
             return None;
@@ -130,18 +150,20 @@ impl SingleTableMatcher {
 
         match &delta.op {
             DeltaOp::Insert { new_values } => {
+                let pk = Self::extract_pk(&self.pk_indices, new_values);
+                self.known_rows.insert(pk.clone(), new_values.clone());
+
                 if self.predicate.eval(new_values) {
-                    let pk = Self::extract_pk(&self.pk_indices, new_values);
                     let projected = self.project(new_values);
-                    let is_existing = self
-                        .matched_rows
-                        .insert(pk.clone(), new_values.clone())
-                        .is_some();
-                    if is_existing {
+                    let was_matched = !self.matched_pks.insert(pk.clone());
+                    if was_matched {
                         Some(SubEvent::Update { pk, projected })
                     } else {
                         Some(SubEvent::New { pk, projected })
                     }
+                } else if self.matched_pks.remove(&pk) {
+                    let projected = self.project(new_values);
+                    Some(SubEvent::Remove { pk, projected })
                 } else {
                     None
                 }
@@ -149,8 +171,10 @@ impl SingleTableMatcher {
 
             DeltaOp::Delete { old_values } => {
                 let pk = Self::extract_pk(&self.pk_indices, old_values);
-                if let Some(prev_row) = self.matched_rows.remove(&pk) {
-                    let projected = self.project(&prev_row);
+                let prev_row = self.known_rows.remove(&pk);
+                if self.matched_pks.remove(&pk) {
+                    let row_for_proj = prev_row.as_deref().unwrap_or(old_values.as_slice());
+                    let projected = self.project(row_for_proj);
                     Some(SubEvent::Remove { pk, projected })
                 } else {
                     None
@@ -162,7 +186,7 @@ impl SingleTableMatcher {
                 new_values,
             } => {
                 let pk = Self::extract_pk_from_partial(&self.pk_indices, old_values);
-                let prev_row = self.matched_rows.get(&pk);
+                let prev_row = self.known_rows.get(&pk);
 
                 let col_count = new_values.len();
                 let mut merged_row = Vec::with_capacity(col_count);
@@ -175,41 +199,67 @@ impl SingleTableMatcher {
                     merged_row.push(val);
                 }
 
-                let was_matched = prev_row.is_some();
+                let was_matched = self.matched_pks.contains(&pk);
                 let now_matches = self.predicate.eval(&merged_row);
 
-                match (was_matched, now_matches) {
+                let event = match (was_matched, now_matches) {
                     (false, true) => {
+                        self.matched_pks.insert(pk.clone());
                         let projected = self.project(&merged_row);
-                        self.matched_rows.insert(pk.clone(), merged_row);
-                        Some(SubEvent::New { pk, projected })
+                        Some(SubEvent::New {
+                            pk: pk.clone(),
+                            projected,
+                        })
                     }
                     (true, true) => {
                         let projected = self.project(&merged_row);
-                        self.matched_rows.insert(pk.clone(), merged_row);
-                        Some(SubEvent::Update { pk, projected })
+                        let prev_projected = prev_row.map(|r| self.project(r));
+                        if prev_projected.as_ref() == Some(&projected) {
+                            None
+                        } else {
+                            Some(SubEvent::Update {
+                                pk: pk.clone(),
+                                projected,
+                            })
+                        }
                     }
                     (true, false) => {
-                        let removed = self.matched_rows.remove(&pk).unwrap();
-                        let projected = self.project(&removed);
-                        Some(SubEvent::Remove { pk, projected })
+                        self.matched_pks.remove(&pk);
+                        let removed_ref =
+                            prev_row.map(Vec::as_slice).unwrap_or(merged_row.as_slice());
+                        let projected = self.project(removed_ref);
+                        Some(SubEvent::Remove {
+                            pk: pk.clone(),
+                            projected,
+                        })
                     }
                     (false, false) => None,
-                }
+                };
+
+                self.known_rows.insert(pk, merged_row);
+                event
             }
         }
     }
 
     #[inline]
     fn extract_pk(pk_indices: &[usize], row: &[Value]) -> PrimaryKey {
-        pk_indices.iter().map(|&idx| row[idx].clone()).collect()
+        pk_indices
+            .iter()
+            .map(|&idx| KeyValue::from(&row[idx]))
+            .collect()
     }
 
     #[inline]
     fn extract_pk_from_partial(pk_indices: &[usize], partial_old: &[Option<Value>]) -> PrimaryKey {
         pk_indices
             .iter()
-            .map(|&idx| partial_old[idx].clone().unwrap_or(Value::Null))
+            .map(|&idx| {
+                partial_old[idx]
+                    .as_ref()
+                    .map(KeyValue::from)
+                    .unwrap_or(KeyValue::Null)
+            })
             .collect()
     }
 
@@ -225,10 +275,9 @@ impl SingleTableMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::session_capture::TxSession;
+    use crate::delta::TxSession;
     use rusqlite::Connection;
 
-    /// Predicate matching rows where column index 2 (`status`) == `"active"`.
     struct ActiveStatusPredicate;
 
     impl RowPredicate for ActiveStatusPredicate {
@@ -256,13 +305,12 @@ mod tests {
 
         let mut matcher = SingleTableMatcher::new(
             Arc::from("users"),
-            vec![0],    // PK: id
-            vec![0, 1], // SELECT id, name
+            vec![0],
+            vec![0, 1],
             Arc::new(ActiveStatusPredicate),
             vec![],
         );
 
-        // Tx 1: Insert matching row, non-matching row, and internal table noise.
         let delta_1 = {
             let mut session = TxSession::start(&conn, &["users"])?;
             conn.execute(
@@ -279,51 +327,53 @@ mod tests {
             )?;
             session.extract_delta(1)?
         };
-        let events_1 = matcher.apply_tx_delta(δ_1);
+
+        let events_1 = matcher.apply_tx_delta(&delta_1);
         assert_eq!(
             events_1,
             vec![SubEvent::New {
-                pk: vec![Value::Integer(1)],
+                pk: vec![KeyValue::Integer(1)],
                 projected: vec![Value::Integer(1), Value::Text("Alice".into())],
             }]
         );
-        // Tx 2: Partial UPDATE on Alice (status untouched) + transition Bob to active.
+
         let delta_2 = {
             let mut session = TxSession::start(&conn, &["users"])?;
             conn.execute("UPDATE users SET name = 'Alice Cooper' WHERE id = 1", [])?;
             conn.execute("UPDATE users SET status = 'active' WHERE id = 2", [])?;
             session.extract_delta(2)?
         };
-        let events_2 = matcher.apply_tx_delta(δ_2);
+
+        let events_2 = matcher.apply_tx_delta(&delta_2);
         assert_eq!(
             events_2,
             vec![
                 SubEvent::Update {
-                    pk: vec![Value::Integer(1)],
+                    pk: vec![KeyValue::Integer(1)],
                     projected: vec![Value::Integer(1), Value::Text("Alice Cooper".into())],
                 },
                 SubEvent::New {
-                    pk: vec![Value::Integer(2)],
+                    pk: vec![KeyValue::Integer(2)],
                     projected: vec![Value::Integer(2), Value::Text("Bob".into())],
                 },
             ]
         );
-        // Tx 3: Delete Alice (verifies full PK + row recovery without tombstone lookup table).
+
         let delta_3 = {
             let mut session = TxSession::start(&conn, &["users"])?;
             conn.execute("DELETE FROM users WHERE id = 1", [])?;
             session.extract_delta(3)?
         };
-        let events_3 = matcher.apply_tx_delta(δ_3);
+
+        let events_3 = matcher.apply_tx_delta(&delta_3);
         assert_eq!(
             events_3,
             vec![SubEvent::Remove {
-                pk: vec![Value::Integer(1)],
+                pk: vec![KeyValue::Integer(1)],
                 projected: vec![Value::Integer(1), Value::Text("Alice Cooper".into())],
             }]
         );
-        // Tx 4: Coalescing test (INSERT + UPDATE + DELETE in same tx -> net no-op;
-        // INSERT + UPDATE -> single net New).
+
         let delta_4 = {
             let mut session = TxSession::start(&conn, &["users"])?;
             conn.execute(
@@ -331,6 +381,7 @@ mod tests {
                 [],
             )?;
             conn.execute("DELETE FROM users WHERE id = 3", [])?;
+
             conn.execute(
                 "INSERT INTO users (id, name, status) VALUES (4, 'Charlie', 'active')",
                 [],
@@ -338,14 +389,16 @@ mod tests {
             conn.execute("UPDATE users SET name = 'Charlie Brown' WHERE id = 4", [])?;
             session.extract_delta(4)?
         };
-        let events_4 = matcher.apply_tx_delta(δ_4);
+
+        let events_4 = matcher.apply_tx_delta(&delta_4);
         assert_eq!(
             events_4,
             vec![SubEvent::New {
-                pk: vec![Value::Integer(4)],
+                pk: vec![KeyValue::Integer(4)],
                 projected: vec![Value::Integer(4), Value::Text("Charlie Brown".into())],
             }]
         );
+
         Ok(())
     }
 }

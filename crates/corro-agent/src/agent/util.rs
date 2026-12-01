@@ -951,6 +951,7 @@ pub async fn apply_buffered_version_in_chunks(
                 Some(tx_timeout),
                 "process_buffered_changes",
             );
+            let mut delta_session = crate::agent::session_capture::maybe_start_session(agent, &tx);
 
             let rows_impacted = insert_buffered_range(
                 &tx,
@@ -969,7 +970,13 @@ pub async fn apply_buffered_version_in_chunks(
                     .map_err(rusqlite_err)?;
             }
 
+            let tx_delta = crate::agent::session_capture::maybe_extract_delta(
+                delta_session.as_mut(),
+                version.0,
+            );
+            drop(delta_session);
             tx.commit().map_err(rusqlite_err)?;
+            crate::agent::session_capture::publish_delta(agent, tx_delta);
 
             if let Some((_bookie_write, bookedw)) = bookedw {
                 bookedw.commit();
@@ -1065,6 +1072,7 @@ pub async fn process_fully_buffered_changes(
                 Some(tx_timeout),
                 "process_buffered_changes",
             );
+            let mut delta_session = crate::agent::session_capture::maybe_start_session(agent, &tx);
 
             info!(%actor_id, %version, "Processing buffered changes to crsql_changes (actor: {actor_id}, version: {version}, last_seq: {last_seq})");
 
@@ -1127,11 +1135,17 @@ pub async fn process_fully_buffered_changes(
                     version: Some(version),
                 })?;
 
+            let tx_delta = crate::agent::session_capture::maybe_extract_delta(
+                delta_session.as_mut(),
+                version.0,
+            );
+            drop(delta_session);
             tx.commit().map_err(|source| ChangeError::Rusqlite {
                 source,
                 actor_id: Some(actor_id),
                 version: Some(version),
             })?;
+            crate::agent::session_capture::publish_delta(agent, tx_delta);
 
             bookedw.commit();
 
@@ -1231,6 +1245,7 @@ pub async fn process_multiple_changes(
 
         let mut tx =
             InterruptibleTransaction::new(tx, Some(tx_timeout), "process_multiple_changes");
+        let mut delta_session = crate::agent::session_capture::maybe_start_session(&agent, &tx);
 
         let mut processed: BTreeMap<ActorId, Vec<_>> = BTreeMap::new();
         let mut changesets = vec![];
@@ -1390,6 +1405,9 @@ pub async fn process_multiple_changes(
             })?;
 
         debug!("inserted {count} new changesets");
+        let tx_delta =
+            crate::agent::session_capture::maybe_extract_delta(delta_session.as_mut(), 0);
+        drop(delta_session);
 
         tx.commit().map_err(|source| {
             if let Some(issue) = source
@@ -1411,6 +1429,7 @@ pub async fn process_multiple_changes(
             }
         })?;
 
+        crate::agent::session_capture::publish_delta(&agent, tx_delta);
         let elapsed = sub_start.elapsed();
         if elapsed >= PROCESSING_WARN_THRESHOLD {
             warn!("process_multiple_changes: commiting transaction took too long - {elapsed:?}");

@@ -1,22 +1,19 @@
-use crate::api::peer::sub_matcher::{RowPredicate, SingleTableMatcher};
+use crate::sub_matcher::{RowPredicate, SingleTableMatcher};
 use fallible_iterator::FallibleIterator;
 use rusqlite::types::Value;
 use sqlite3_parser::ast::{
-    Cmd, Expr, Literal, OneSelect, Operator, QualifiedName, ResultColumn, Select, SelectBody, Stmt,
-    TableOrSubquery, UnaryOperator,
+    Cmd, Expr, Literal, OneSelect, Operator, QualifiedName, ResultColumn, Select, SelectBody,
+    SelectTable, Stmt, UnaryOperator,
 };
 use sqlite3_parser::lexer::sql::Parser;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Metadata describing a table's column layout in the main database.
 #[derive(Debug, Clone)]
 pub struct TableLayout {
     pub name: Arc<str>,
-    /// Ordered list of column names matching their physical column index in SQLite.
     pub columns: Vec<String>,
-    /// Physical column indices forming the PRIMARY KEY.
     pub pk_indices: Vec<usize>,
 }
 
@@ -29,7 +26,6 @@ impl TableLayout {
     }
 }
 
-/// Compiled execution plan for a single-table subscription eligible for the in-memory fast path.
 pub struct CompiledSubPlan {
     pub table: Arc<str>,
     pub pk_indices: Vec<usize>,
@@ -49,8 +45,6 @@ impl CompiledSubPlan {
     }
 }
 
-/// Attempts to compile a subscription SQL query into an in-memory `CompiledSubPlan`.
-/// Returns `Ok(None)` if the query requires relational joins, aggregations, or unsupported SQL constructs.
 pub fn try_compile_single_table(
     sql: &str,
     schemas: &HashMap<String, TableLayout>,
@@ -81,30 +75,48 @@ fn compile_select(
     select: &Select,
     schemas: &HashMap<String, TableLayout>,
 ) -> Result<Option<CompiledSubPlan>, String> {
-    if select.with.is_some() || !select.body.compounds.is_empty() {
+    let has_compounds = select
+        .body
+        .compounds
+        .as_ref()
+        .is_some_and(|c| !c.is_empty());
+    if select.with.is_some() || has_compounds {
         return Ok(None);
     }
 
     let SelectBody { select: one, .. } = &select.body;
-    let core = match one {
-        OneSelect::Select(core) => core,
+    let (distinctness, columns, from, where_clause, group_by, window_clause) = match one {
+        OneSelect::Select {
+            distinctness,
+            columns,
+            from,
+            where_clause,
+            group_by,
+            window_clause,
+        } => (
+            distinctness,
+            columns,
+            from,
+            where_clause,
+            group_by,
+            window_clause,
+        ),
         OneSelect::Values(_) => return Ok(None),
     };
 
-    if core.distinctness.is_some() || core.group_by.is_some() || core.window_clause.is_some() {
+    if distinctness.is_some() || group_by.is_some() || window_clause.is_some() {
         return Ok(None);
     }
 
-    let from = match &core.from {
-        Some(f) if f.joins.is_empty() => f,
+    let from = match from {
+        Some(f) if f.joins.as_ref().is_none_or(|j| j.is_empty()) => f,
         _ => return Ok(None),
     };
 
-    let table_name = match &from.select {
-        Some(TableOrSubquery::Table {
-            name: QualifiedName { name, .. },
-            ..
-        }) => name.0.trim_matches('"').trim_matches('`').to_lowercase(),
+    let table_name = match from.select.as_deref() {
+        Some(SelectTable::Table(QualifiedName { name, .. }, _, _)) => {
+            name.0.trim_matches('"').trim_matches('`').to_lowercase()
+        }
         _ => return Ok(None),
     };
 
@@ -114,7 +126,7 @@ fn compile_select(
     };
 
     let mut projected_indices = Vec::new();
-    for col in &core.columns {
+    for col in columns {
         match col {
             ResultColumn::Star => {
                 projected_indices.extend(0..layout.columns.len());
@@ -133,7 +145,7 @@ fn compile_select(
         }
     }
 
-    let predicate: Arc<dyn RowPredicate> = match &core.where_clause {
+    let predicate: Arc<dyn RowPredicate> = match where_clause {
         None => Arc::new(CompiledExpr::AlwaysTrue),
         Some(expr) => match compile_expr(expr, layout) {
             Some(compiled) => Arc::new(compiled),
@@ -300,14 +312,14 @@ fn resolve_column_idx(expr: &Expr, layout: &TableLayout) -> Option<usize> {
                 None
             }
         }
-        Expr::Parenthesized(inner) => resolve_column_idx(inner, layout),
+        Expr::Parenthesized(inner) if inner.len() == 1 => resolve_column_idx(&inner[0], layout),
         _ => None,
     }
 }
 
-fn compile_expr(expr: &Expr, layout: &TableLayout) -> Option {
+fn compile_expr(expr: &Expr, layout: &TableLayout) -> Option<CompiledExpr> {
     match expr {
-        Expr::Parenthesized(inner) => compile_expr(inner, layout),
+        Expr::Parenthesized(inner) if inner.len() == 1 => compile_expr(&inner[0], layout),
         Expr::Id(_) | Expr::Qualified(_, _) => {
             resolve_column_idx(expr, layout).map(CompiledExpr::Column)
         }
@@ -391,11 +403,12 @@ fn compile_expr(expr: &Expr, layout: &TableLayout) -> Option {
         _ => None,
     }
 }
-fn compile_literal(lit: &Literal) -> Option {
+
+fn compile_literal(lit: &Literal) -> Option<Value> {
     match lit {
         Literal::Null => Some(Value::Null),
-        Literal::True => Some(Value::Integer(1)),
-        Literal::False => Some(Value::Integer(0)),
+        Literal::Keyword(kw) if kw.eq_ignore_ascii_case("TRUE") => Some(Value::Integer(1)),
+        Literal::Keyword(kw) if kw.eq_ignore_ascii_case("FALSE") => Some(Value::Integer(0)),
         Literal::Numeric(num) => {
             if let Ok(i) = num.parse::<i64>() {
                 Some(Value::Integer(i))
@@ -407,8 +420,8 @@ fn compile_literal(lit: &Literal) -> Option {
         }
         Literal::String(s) => {
             let unquoted = s
-                .strip_prefix('\x27')
-                .and_then(|rest| rest.strip_suffix('\x27'))
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
                 .unwrap_or(s)
                 .replace("''", "'");
             Some(Value::Text(unquoted))
@@ -416,9 +429,11 @@ fn compile_literal(lit: &Literal) -> Option {
         _ => None,
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn sample_schemas() -> HashMap<String, TableLayout> {
         let mut map = HashMap::new();
         map.insert(

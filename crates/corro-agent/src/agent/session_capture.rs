@@ -1,9 +1,11 @@
 pub use corro_types::delta::{DeltaOp, RowDelta, TxDelta};
 use rusqlite::{
-    session::{ChangesetIter, OperationType, Session},
+    fallible_streaming_iterator::FallibleStreamingIterator,
+    session::{ChangesetIter, Operation, Session},
     types::{Value, ValueRef},
     Connection,
 };
+use std::io::Read;
 use std::sync::Arc;
 
 pub struct TxSession<'conn> {
@@ -12,31 +14,31 @@ pub struct TxSession<'conn> {
 
 impl<'conn> TxSession<'conn> {
     /// Starts an SQLite session attached exclusively to user-defined application tables.
-    /// Internal `__corro_*` and `*__crsql_*` tables are excluded to avoid replication noise.
     pub fn start(conn: &'conn Connection, user_tables: &[&str]) -> rusqlite::Result<Self> {
         let mut session = Session::new(conn)?;
         for table in user_tables {
-            session.attach(Some(table))?;
+            session.attach(Some(*table))?;
         }
         Ok(Self { session })
     }
 
-    /// Extracts and decodes the binary changeset into structured `TxDelta` records
-    /// right before committing the underlying transaction.
+    /// Extracts and decodes the binary changeset into structured `TxDelta` records.
     pub fn extract_delta(&mut self, tx_seq: u64) -> rusqlite::Result<TxDelta> {
         let mut buf = Vec::new();
         self.session.changeset_strm(&mut buf)?;
 
-        let mut changes = Vec::new();
-        let mut iter = ChangesetIter::start_strm(&mut buf.as_slice())?;
+        let mut slice = buf.as_slice();
+        let mut reader: &mut dyn Read = &mut slice;
+        let mut iter = ChangesetIter::start_strm(&&mut reader)?;
 
+        let mut changes = Vec::new();
         while let Some(item) = iter.next()? {
             let header = item.op()?;
             let table: Arc<str> = Arc::from(header.table_name());
             let col_count = header.column_count();
 
             match header.operation_type() {
-                OperationType::Insert => {
+                Operation::Insert => {
                     let mut new_values = Vec::with_capacity(col_count);
                     for i in 0..col_count {
                         let val = item.new_value(i).map(to_owned_value).unwrap_or(Value::Null);
@@ -47,7 +49,7 @@ impl<'conn> TxSession<'conn> {
                         op: DeltaOp::Insert { new_values },
                     });
                 }
-                OperationType::Delete => {
+                Operation::Delete => {
                     let mut old_values = Vec::with_capacity(col_count);
                     for i in 0..col_count {
                         let val = item.old_value(i).map(to_owned_value).unwrap_or(Value::Null);
@@ -58,7 +60,7 @@ impl<'conn> TxSession<'conn> {
                         op: DeltaOp::Delete { old_values },
                     });
                 }
-                OperationType::Update => {
+                Operation::Update => {
                     let mut old_values = Vec::with_capacity(col_count);
                     let mut new_values = Vec::with_capacity(col_count);
                     for i in 0..col_count {

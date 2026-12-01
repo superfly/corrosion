@@ -59,6 +59,7 @@ pub struct SubsManager(Arc<RwLock<InnerSubsManager>>);
 struct InnerSubsManager {
     handles: BTreeMap<Uuid, MatcherHandle>,
     queries: HashMap<String, Uuid>,
+    delta_tx: Option<tokio::sync::broadcast::Sender<Arc<crate::delta::TxDelta>>>,
 }
 
 // tools to bootstrap a new subscriber or notifier
@@ -88,6 +89,10 @@ impl Manager<MatcherHandle> for SubsManager {
 }
 
 impl SubsManager {
+    pub fn set_delta_tx(&self, tx: tokio::sync::broadcast::Sender<Arc<crate::delta::TxDelta>>) {
+        self.0.write().delta_tx = Some(tx);
+    }
+
     pub fn get(&self, id: &Uuid) -> Option<MatcherHandle> {
         self.0.read().get(id)
     }
@@ -133,6 +138,28 @@ impl SubsManager {
 
         let id = Uuid::new_v4();
         let (evt_tx, evt_rx) = mpsc::channel(SUB_EVENT_CHANNEL_CAP);
+
+        if let Some(delta_tx) = inner.delta_tx.clone() {
+            if let Ok(Some(plan)) =
+                crate::sub_compiler::try_compile_single_table(sql, &schema.to_table_layouts())
+            {
+                let rx_deltas = delta_tx.subscribe();
+                let handle = Matcher::create_session_in_memory(
+                    id,
+                    subs_path.to_path_buf(),
+                    schema,
+                    pool.client_dedicated()?,
+                    evt_tx,
+                    sql,
+                    plan,
+                    rx_deltas,
+                    tripwire,
+                )?;
+                inner.handles.insert(id, handle.clone());
+                inner.queries.insert(sql.to_owned(), id);
+                return Ok((handle, Some(MatcherCreated { evt_rx })));
+            }
+        }
 
         let handle_res = Matcher::create(
             id,
@@ -265,6 +292,7 @@ pub struct MatcherHandle {
 #[derive(Debug)]
 struct InnerMatcherHandle {
     id: Uuid,
+    is_session_driven: bool,
     sql: String,
     hash: String,
     pool: sqlite_pool::RusqlitePool,
@@ -385,6 +413,10 @@ impl Handle for MatcherHandle {
             );
             true
         }
+    }
+
+    fn is_session_driven(&self) -> bool {
+        self.inner.is_session_driven
     }
 
     fn get_counter(&self, table: &str) -> &HandleMetrics {
@@ -638,7 +670,348 @@ pub const QUERY_TABLE_NAME: &str = "query";
 
 pub const SUB_DB_PATH: &str = "sub.sqlite";
 
+#[inline]
+fn rusqlite_val_to_sqlite_val(v: &rusqlite::types::Value) -> SqliteValue {
+    match v {
+        rusqlite::types::Value::Null => SqliteValue::Null,
+        rusqlite::types::Value::Integer(i) => SqliteValue::Integer(*i),
+        rusqlite::types::Value::Real(f) => SqliteValue::Real(corro_api_types::Real(*f)),
+        rusqlite::types::Value::Text(t) => SqliteValue::Text(t.clone().into()),
+        rusqlite::types::Value::Blob(b) => SqliteValue::Blob(b.clone().into()),
+    }
+}
+
 impl Matcher {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_in_memory(
+        id: Uuid,
+        subs_path: Utf8PathBuf,
+        schema: &Schema,
+        state_conn: CrConn,
+        evt_tx: mpsc::Sender<QueryEvent>,
+        sql: &str,
+        plan: crate::sub_compiler::CompiledSubPlan,
+        mut rx_deltas: tokio::sync::broadcast::Receiver<Arc<crate::delta::TxDelta>>,
+        tripwire: Tripwire,
+    ) -> Result<MatcherHandle, MatcherError> {
+        use crate::sub_matcher::{PrimaryKey, SubEvent};
+        use rusqlite::OpenFlags;
+
+        let sub_path = Self::sub_path(subs_path.as_path(), id);
+        let sql_hash = hex::encode(seahash::hash(sql.as_bytes()).to_be_bytes());
+        let mem_uri = format!(
+            "file:corro_mem_sub_{}?mode=memory&cache=shared",
+            id.simple()
+        );
+
+        info!(%sql_hash, sub_id = %id, table = %plan.table, "Initializing in-memory session-delta subscription (zero disk SQLite)");
+
+        let layout = schema
+            .to_table_layouts()
+            .get(&plan.table.to_lowercase())
+            .cloned()
+            .ok_or(MatcherError::UnsupportedStatement)?;
+
+        let col_names: Vec<ColumnName> = plan
+            .projected_indices
+            .iter()
+            .map(|&idx| ColumnName(layout.columns[idx].as_str().into()))
+            .collect();
+
+        let mut parser = Parser::new(sql.as_bytes());
+        let parsed = match parser.next()?.ok_or(MatcherError::StatementRequired)? {
+            Cmd::Stmt(Stmt::Select(ref select)) => extract_select_columns(select, schema)?,
+            _ => return Err(MatcherError::UnsupportedStatement),
+        };
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+        let mut mem_conn = Connection::open_with_flags(&mem_uri, flags)?;
+        let query_cols: Vec<String> = (0..col_names.len()).map(|i| format!("col_{i}")).collect();
+        let cols_ddl = if query_cols.is_empty() {
+            "__corro_dummy INTEGER".to_string()
+        } else {
+            query_cols.join(", ")
+        };
+
+        mem_conn.execute_batch(&format!(
+            r#"
+            CREATE TABLE query (__corro_rowid INTEGER PRIMARY KEY, {cols_ddl});
+            CREATE TABLE changes (
+                {CHANGE_ID_COL} INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                __corro_rowid INTEGER NOT NULL,
+                {CHANGE_TYPE_COL} INTEGER NOT NULL,
+                {cols_ddl}
+            );
+            "#
+        ))?;
+
+        let mut pool_cfg = sqlite_pool::Config::new(std::path::PathBuf::from(&mem_uri)).max_size(4);
+        pool_cfg.open_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let pool = pool_cfg
+            .create_pool()
+            .expect("could not build in-memory sub pool");
+
+        let cancel = CancellationToken::new();
+        let state = Arc::new((Mutex::new(MatcherState::Running), Condvar::new()));
+        let (last_change_tx, last_change_rx) = watch::channel(ChangeId(0));
+        let (changes_tx, _changes_rx) = mpsc::channel(1);
+        let (purge_tx, mut purge_rx) = mpsc::channel(10);
+
+        let mut counter_map = HashMap::new();
+        for table in parsed.table_columns.keys() {
+            counter_map.insert(
+                table.clone(),
+                HandleMetrics {
+                    matched_count: counter!("corro.subs.changes.matched.count", "sql_hash" => sql_hash.clone(), "table" => table.to_string()),
+                },
+            );
+        }
+
+        let handle = MatcherHandle {
+            inner: Arc::new(InnerMatcherHandle {
+                id,
+                is_session_driven: true,
+                sql: sql.to_owned(),
+                hash: sql_hash,
+                pool,
+                parsed,
+                col_names: col_names.clone(),
+                cancel: cancel.clone(),
+                last_change_rx,
+                changes_tx,
+                purge_tx,
+                cached_statements: HashMap::new(),
+                subs_path: sub_path.to_string(),
+                metrics: counter_map,
+                processing_stats: Arc::new(Mutex::new(ProcessingStats {
+                    ema_ms_per_sec: 0.0,
+                    last_process_time: None,
+                })),
+            }),
+            state,
+        };
+
+        spawn_counted(async move {
+            let start = Instant::now();
+            let table_ident = plan.table.as_ref();
+            let scan_sql = format!("SELECT * FROM [{table_ident}]");
+            let col_count = layout.columns.len();
+
+            let initial_rows_res = block_in_place(|| {
+                let mut prepped = state_conn.prepare(&scan_sql)?;
+                let mut rows = prepped.query([])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let mut vals = Vec::with_capacity(col_count);
+                    for i in 0..col_count {
+                        vals.push(row.get::<_, rusqlite::types::Value>(i)?);
+                    }
+                    out.push(vals);
+                }
+                Ok::<_, rusqlite::Error>(out)
+            });
+            drop(state_conn);
+
+            let initial_rows = match initial_rows_res {
+                Ok(r) => r,
+                Err(e) => {
+                    error!(sub_id = %id, "in-memory sub initial snapshot failed: {e}");
+                    let _ = evt_tx.send(QueryEvent::Error(e.to_compact_string())).await;
+                    return;
+                }
+            };
+
+            let pk_indices = plan.pk_indices.clone();
+            let projected_indices = plan.projected_indices.clone();
+            let predicate = plan.predicate.clone();
+
+            let mut initial_matched: Vec<(PrimaryKey, Vec<SqliteValue>)> = Vec::new();
+            for row in &initial_rows {
+                if predicate.eval(row) {
+                    let pk: PrimaryKey = pk_indices
+                        .iter()
+                        .map(|&idx| crate::sub_matcher::KeyValue::from(&row[idx]))
+                        .collect();
+                    let projected: Vec<SqliteValue> = projected_indices
+                        .iter()
+                        .map(|&idx| rusqlite_val_to_sqlite_val(&row[idx]))
+                        .collect();
+                    initial_matched.push((pk, projected));
+                }
+            }
+
+            let mut matcher = plan.into_matcher(initial_rows);
+            let mut rowid_map: HashMap<PrimaryKey, u64> =
+                HashMap::with_capacity(initial_matched.len());
+            let mut next_rowid: u64 = 1;
+
+            let insert_query_sql = format!(
+                "INSERT INTO query (__corro_rowid, {}) VALUES (?, {})",
+                query_cols.join(", "),
+                vec!["?"; query_cols.len()].join(", ")
+            );
+            let insert_change_sql = format!(
+                "INSERT INTO changes (__corro_rowid, {CHANGE_TYPE_COL}, {}) VALUES (?, ?, {}) RETURNING {CHANGE_ID_COL}",
+                query_cols.join(", "),
+vec!["?"; query_cols.len()].join(", ")
+);
+            block_in_place(|| {
+                if let Ok(mut stmt) = mem_conn.prepare(&insert_query_sql) {
+                    for (pk, cells) in &initial_matched {
+                        let rid = next_rowid;
+                        next_rowid += 1;
+                        rowid_map.insert(pk.clone(), rid);
+                        let _ = stmt.raw_bind_parameter(1, rid as i64);
+                        for (i, cell) in cells.iter().enumerate() {
+                            let _ = stmt.raw_bind_parameter(i + 2, cell);
+                        }
+                        let mut r = stmt.raw_query();
+                        let _ = r.next();
+                    }
+                }
+            });
+            if evt_tx.send(QueryEvent::Columns(col_names)).await.is_err() {
+                return;
+            }
+            for (pk, cells) in initial_matched {
+                if let Some(&rid) = rowid_map.get(&pk) {
+                    if evt_tx
+                        .send(QueryEvent::Row(RowId(rid), cells))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            let elapsed = start.elapsed();
+            if evt_tx
+                .send(QueryEvent::EndOfQuery {
+                    time: elapsed.as_secs_f64(),
+                    change_id: Some(ChangeId(0)),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tripwire.clone() => break,
+                Some(resp_tx) = purge_rx.recv() => {
+                let res = block_in_place(|| Self::purge_old_changes(&mut mem_conn));
+                let _ = resp_tx.send(res);
+                }
+                res = rx_deltas.recv() => {
+                match res {
+                Ok(first_delta) => {
+                tokio::select! { biased; _ = cancel.cancelled() => return, _ = tokio::time::sleep(Duration::from_millis(5)) => {} }
+                let mut combined = (*first_delta).clone();
+                while let Ok(next_delta) = rx_deltas.try_recv() {
+                    combined.tx_seq = next_delta.tx_seq;
+                    combined.changes.extend(next_delta.changes.iter().cloned());
+                }
+                let events = matcher.apply_tx_delta(&combined);
+                for ev in events {
+                let (change_type, rowid, projected) = match ev {
+                SubEvent::New { pk, projected } => {
+                let rid = *rowid_map.entry(pk).or_insert_with(|| {
+                let r = next_rowid;
+                next_rowid += 1;
+                r
+                });
+                (ChangeType::Insert, rid, projected)
+                }
+                SubEvent::Update { pk, projected } => {
+                let rid = *rowid_map.entry(pk).or_insert_with(|| {
+                let r = next_rowid;
+                next_rowid += 1;
+                r
+                });
+                (ChangeType::Update, rid, projected)
+                }
+                SubEvent::Remove { pk, projected } => {
+                let rid = rowid_map.remove(&pk).unwrap_or_else(|| {
+                let r = next_rowid;
+                next_rowid += 1;
+                r
+                });
+                (ChangeType::Delete, rid, projected)
+                }
+                };
+                let cells: Vec<SqliteValue> = projected
+                .iter()
+                .map(rusqlite_val_to_sqlite_val)
+                .collect();
+                let cid_opt: Option<ChangeId> = block_in_place(|| {
+                match change_type {
+                ChangeType::Insert | ChangeType::Update => {
+                let _ = mem_conn.execute(
+                "DELETE FROM query WHERE __corro_rowid = ?",
+                [rowid as i64],
+                );
+                if let Ok(mut stmt) = mem_conn.prepare_cached(&insert_query_sql) {
+                let _ = stmt.raw_bind_parameter(1, rowid as i64);
+                for (i, cell) in cells.iter().enumerate() {
+                let _ = stmt.raw_bind_parameter(i + 2, cell);
+                }
+                let mut r = stmt.raw_query();
+                let _ = r.next();
+                }
+                }
+                ChangeType::Delete => {
+                let _ = mem_conn.execute(
+                "DELETE FROM query WHERE __corro_rowid = ?",
+                [rowid as i64],
+                );
+                }
+                }
+                let mut cstmt = mem_conn.prepare_cached(&insert_change_sql).ok()?;
+                cstmt.raw_bind_parameter(1, rowid as i64).ok()?;
+                cstmt.raw_bind_parameter(2, change_type).ok()?;
+                for (i, cell) in cells.iter().enumerate() {
+                cstmt.raw_bind_parameter(i + 3, cell).ok()?;
+                }
+                let mut crows = cstmt.raw_query();
+                crows.next().ok()?.and_then(|r| r.get::<_, ChangeId>(0).ok())
+                });
+                if let Some(change_id) = cid_opt {
+                let _ = last_change_tx.send(change_id);
+                if evt_tx
+                .send(QueryEvent::Change(
+                change_type,
+                RowId(rowid),
+                cells,
+                change_id,
+                ))
+                .await
+                .is_err()
+                {
+                return;
+                }
+                }
+                }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                warn!(sub_id = %id, "in-memory session subscription lagged by {skipped} tx deltas");
+                break;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+                }
+                }
+            }
+            drop(mem_conn);
+        });
+        Ok(handle)
+    }
     fn new(
         id: Uuid,
         subs_path: &Utf8PathBuf,
@@ -858,6 +1231,7 @@ impl Matcher {
         let handle = MatcherHandle {
             inner: Arc::new(InnerMatcherHandle {
                 id,
+                is_session_driven: false,
                 sql: sql.to_owned(),
                 hash: sql_hash.clone(),
                 pool: sqlite_pool::Config::new(sub_db_path.into_std_path_buf())
