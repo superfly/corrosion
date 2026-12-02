@@ -1273,7 +1273,9 @@ pub async fn process_multiple_changes(
                         },
                         None => false,
                     },
-                    None => seen.contains_key(&version),
+                    // an empty changeset still closes a version that is
+                    // only partially known
+                    None => matches!(seen.get(&version), Some(None)),
                 }) {
                     continue;
                 }

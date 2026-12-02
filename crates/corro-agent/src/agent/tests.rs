@@ -1840,3 +1840,208 @@ async fn test_schema_change_retries_all_fully_buffered_partials() -> eyre::Resul
 
     Ok(())
 }
+
+// ta2 gets the first chunk of a ta1 version by broadcast, then ta1 overwrites
+// every row of that version. Sync answers ta2's partial need with an Empty,
+// which is the only thing that can resolve the partial: no node has the rest
+// of the version any more. handle_changes must not drop that Empty because it
+// has seen a chunk of the same version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn partial_version_cleared_at_source_is_resolved_by_sync() -> eyre::Result<()> {
+    _ = tracing_subscriber::fmt::try_init();
+
+    let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+    let ta1 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+    let ta2 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+    let (rtt_tx, _rtt_rx) = mpsc::channel(1024);
+    let ta2_transport = Transport::new(&ta2.agent.config().gossip, rtt_tx.clone()).await?;
+    let ta1_actor = ta1.agent.actor_id();
+
+    // version 1 on ta1: one row, 4 column changes (seqs 0..=3)
+    insert_rows(ta1.agent.clone(), 1, 1).await;
+
+    // broadcast delivers only seq 0 of version 1 to ta2
+    let (chunk, _, _) = get_rows(ta1.agent.clone(), vec![(dbvri!(1, 1), Some(dbsri!(0, 0)))])
+        .await?
+        .remove(0);
+    assert!(!chunk.is_complete());
+    ta2.agent
+        .tx_changes()
+        .send((chunk, ChangeSource::Broadcast, None))
+        .await?;
+
+    timeout(Duration::from_secs(5), async {
+        while ta2
+            .bookie
+            .ensure(ta1_actor)
+            .read()
+            .get_partial(&CrsqlDbVersion(1))
+            .is_none()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+
+    // version 2 on ta1 overwrites every column of the row: version 1 is cleared
+    insert_rows(ta1.agent.clone(), 1, 1).await;
+
+    for round in 1..=2 {
+        parallel_sync(
+            &ta2.agent,
+            &ta2_transport,
+            vec![(ta1_actor, ta1.agent.gossip_addr())],
+            generate_sync(&ta2.bookie, ta2.agent.actor_id()).await,
+        )
+        .await?;
+
+        // version 2 comes back in the same sync; once it's booked the Empty for
+        // version 1 has been handled too
+        timeout(Duration::from_secs(5), async {
+            while !ta2
+                .bookie
+                .ensure(ta1_actor)
+                .read()
+                .contains_version(&CrsqlDbVersion(2))
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        sleep(Duration::from_millis(200)).await;
+
+        let partial = ta2
+            .bookie
+            .ensure(ta1_actor)
+            .read()
+            .get_partial(&CrsqlDbVersion(1))
+            .cloned();
+        println!("after sync round {round}: version 1 partial = {partial:?}");
+    }
+
+    let booked = ta2.bookie.ensure(ta1_actor);
+    let booked = booked.read();
+    let partial_need = generate_sync(&ta2.bookie, ta2.agent.actor_id())
+        .await
+        .partial_need
+        .get(&ta1_actor)
+        .cloned();
+    assert!(
+        booked.get_partial(&CrsqlDbVersion(1)).is_none(),
+        "version 1 is still partial on ta2 after 2 syncs (partial_need: {partial_need:?}): \
+         ta1 answered with an Empty and handle_changes dropped it as already seen"
+    );
+
+    tripwire_tx.send(()).await.ok();
+    tripwire_worker.await;
+    wait_for_all_pending_handles().await;
+
+    Ok(())
+}
+
+// A chunk of a version and the complete version (e.g. a broadcast chunk and a
+// sync answer) land in the same batch. The version is applied, so it must not
+// stay booked as partial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn chunk_and_complete_version_in_one_batch() -> eyre::Result<()> {
+    _ = tracing_subscriber::fmt::try_init();
+
+    let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+    let ta1 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+    let ta2 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+    let tx_timeout = Duration::from_secs(60);
+    let ta1_actor = ta1.agent.actor_id();
+
+    insert_rows(ta1.agent.clone(), 1, 1).await;
+
+    let mut rows = get_rows(ta1.agent.clone(), vec![(dbvri!(1, 1), Some(dbsri!(0, 0)))]).await?;
+    rows.extend(get_rows(ta1.agent.clone(), vec![(dbvri!(1, 1), None)]).await?);
+    assert!(!rows[0].0.is_complete() && rows[1].0.is_complete());
+
+    process_multiple_changes(ta2.agent.clone(), ta2.bookie.clone(), rows, tx_timeout).await?;
+
+    let applied: i64 = ta2.agent.pool().read().await?.query_row(
+        "SELECT COUNT(*) FROM crsql_changes WHERE site_id = ? AND db_version = 1",
+        [ta1_actor],
+        |row| row.get(0),
+    )?;
+    let bk_rows: i64 = ta2.agent.pool().read().await?.query_row(
+        "SELECT COUNT(*) FROM __corro_seq_bookkeeping WHERE site_id = ? AND db_version = 1",
+        [ta1_actor],
+        |row| row.get(0),
+    )?;
+    let partial = ta2
+        .bookie
+        .ensure(ta1_actor)
+        .read()
+        .get_partial(&CrsqlDbVersion(1))
+        .cloned();
+    let partial_need = generate_sync(&ta2.bookie, ta2.agent.actor_id())
+        .await
+        .partial_need
+        .get(&ta1_actor)
+        .cloned();
+    println!("applied rows: {applied}, seq bookkeeping rows: {bk_rows}, partial: {partial:?}, partial_need: {partial_need:?}");
+
+    assert_eq!(applied, 4, "version 1 should be applied");
+    assert!(
+        partial.is_none() && bk_rows == 0,
+        "version 1 was applied but is still booked as partial {partial:?} \
+         ({bk_rows} __corro_seq_bookkeeping rows), so sync asks peers for it: {partial_need:?}"
+    );
+
+    tripwire_tx.send(()).await.ok();
+    tripwire_worker.await;
+    wait_for_all_pending_handles().await;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn chunk_and_empty_version_in_one_batch() -> eyre::Result<()> {
+    _ = tracing_subscriber::fmt::try_init();
+
+    let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+    let ta1 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+    let ta2 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+    let tx_timeout = Duration::from_secs(60);
+    let ta1_actor = ta1.agent.actor_id();
+
+    // version 1 has 4 seqs, and ta2 gets only the first one
+    insert_rows(ta1.agent.clone(), 1, 1).await;
+    let mut rows = get_rows(ta1.agent.clone(), vec![(dbvri!(1, 1), Some(dbsri!(0, 0)))]).await?;
+    assert!(!rows[0].0.is_complete());
+
+    // version 2 overwrites all of it, so a sync answers version 1 with an
+    // Empty that lands in the same batch as the chunk
+    insert_rows(ta1.agent.clone(), 1, 1).await;
+    rows.push((
+        ChangeV1 {
+            actor_id: ta1_actor,
+            changeset: Changeset::Empty {
+                versions: CrsqlDbVersionRange::single(CrsqlDbVersion(1)),
+                ts: None,
+            },
+        },
+        ChangeSource::Sync,
+        Instant::now(),
+    ));
+
+    process_multiple_changes(ta2.agent.clone(), ta2.bookie.clone(), rows, tx_timeout).await?;
+
+    let booked = ta2.bookie.ensure(ta1_actor);
+    let booked = booked.read();
+    assert!(
+        booked.get_partial(&CrsqlDbVersion(1)).is_none(),
+        "version 1 is still partial: {:?}",
+        booked.get_partial(&CrsqlDbVersion(1))
+    );
+    assert!(booked.contains(CrsqlDbVersion(1), None));
+    drop(booked);
+
+    tripwire_tx.send(()).await.ok();
+    tripwire_worker.await;
+    wait_for_all_pending_handles().await;
+
+    Ok(())
+}

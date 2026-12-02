@@ -1090,10 +1090,12 @@ pub async fn handle_changes(
                     continue;
                 }
             }
-        } else if change
-            .versions()
-            .all(|v| seen.contains_key(&(change.actor_id, v)))
-        {
+        } else if change.versions().all(|v| {
+            // an empty changeset only repeats a version none of whose seqs
+            // were seen: after a partial chunk, it is what closes the version
+            seen.get(&(change.actor_id, v))
+                .is_some_and(|seqs| seqs.is_empty())
+        }) {
             if matches!(src, ChangeSource::Broadcast) {
                 counter!("corro.broadcast.duplicate.count", "from" => "cache").increment(1);
             }
@@ -2223,6 +2225,151 @@ mod tests {
             "after grace period, calculate_batch_size must be free to inflate (got {inflated}, current {})",
             state.current_batch_size,
         );
+
+        Ok(())
+    }
+
+    // A version whose first chunk was seen, and whose remaining rows were
+    // then overwritten everywhere, can only be resolved by the `Empty` that
+    // sync serves for it. The seen cache must not drop that `Empty` as a
+    // duplicate of the chunk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_empty_after_seen_partial_chunk_is_applied() -> eyre::Result<()> {
+        _ = tracing_subscriber::fmt::try_init();
+        let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+        let dir = tempfile::tempdir()?;
+
+        let config = Config::builder()
+            .db_path(dir.path().join("corrosion.db").display().to_string())
+            .gossip_addr("127.0.0.1:0".parse()?)
+            .api_addr("127.0.0.1:0".parse()?)
+            .build()?;
+
+        let (agent, agent_options) = setup(config, tripwire.clone()).await?;
+        execute_schema(&agent, vec![TEST_SCHEMA.to_owned()]).await?;
+
+        let writer = ActorId(uuid::Uuid::new_v4());
+        let other = ActorId(uuid::Uuid::new_v4());
+        let bookie = Bookie::new(Default::default());
+        let handler = tokio::spawn(handle_changes(
+            agent.clone(),
+            bookie.clone(),
+            agent_options.rx_changes,
+            tripwire,
+        ));
+
+        let row = |actor_id: ActorId, seq: u64| -> eyre::Result<Change> {
+            Ok(Change {
+                table: TableName("tests".into()),
+                pk: pack_columns(&vec![(seq as i64 + 1).into()])?,
+                cid: ColumnName("text".into()),
+                val: "v1".into(),
+                col_version: 1,
+                db_version: CrsqlDbVersion(1),
+                seq: CrsqlSeq(seq),
+                site_id: actor_id.to_bytes(),
+                cl: 1,
+            })
+        };
+
+        // 1. broadcast delivers only the first chunk of the writer's version 1
+        //    (seqs 0..=0 of 0..=1)
+        agent
+            .tx_changes()
+            .send((
+                ChangeV1 {
+                    actor_id: writer,
+                    changeset: Changeset::Full {
+                        version: CrsqlDbVersion(1),
+                        changes: vec![row(writer, 0)?],
+                        seqs: dbsr!(0, 0),
+                        last_seq: CrsqlSeq(1),
+                        ts: agent.clock().new_timestamp().into(),
+                    },
+                },
+                ChangeSource::Broadcast,
+                None,
+            ))
+            .await?;
+
+        timeout(Duration::from_secs(5), async {
+            while bookie
+                .get(&writer)
+                .and_then(|b| b.read().get_partial(&CrsqlDbVersion(1)).cloned())
+                .is_none()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+
+        // 2. by the time this node syncs, every peer has version 1 cleared
+        //    (all its rows overwritten), so handle_need answers the partial
+        //    need with an Empty for it
+        agent
+            .tx_changes()
+            .send((
+                ChangeV1 {
+                    actor_id: writer,
+                    changeset: Changeset::Empty {
+                        versions: dbvr!(1, 1),
+                        ts: None,
+                    },
+                },
+                ChangeSource::Sync,
+                None,
+            ))
+            .await?;
+
+        // changes are handled in order: once this one is booked, the Empty
+        // above has been dropped or applied
+        agent
+            .tx_changes()
+            .send((
+                ChangeV1 {
+                    actor_id: other,
+                    changeset: Changeset::Full {
+                        version: CrsqlDbVersion(1),
+                        changes: vec![Change {
+                            site_id: other.to_bytes(),
+                            pk: pack_columns(&vec![100i64.into()])?,
+                            ..row(other, 0)?
+                        }],
+                        seqs: dbsr!(0, 0),
+                        last_seq: CrsqlSeq(0),
+                        ts: agent.clock().new_timestamp().into(),
+                    },
+                },
+                ChangeSource::Sync,
+                None,
+            ))
+            .await?;
+
+        timeout(Duration::from_secs(5), async {
+            while !bookie
+                .get(&other)
+                .is_some_and(|b| b.read().contains_version(&CrsqlDbVersion(1)))
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+
+        let booked = bookie.get(&writer).unwrap().read();
+        assert!(
+            booked.get_partial(&CrsqlDbVersion(1)).is_none(),
+            "the Empty for version 1 was dropped by the seen cache: version 1 stays partial \
+             with seqs {:?}, and every later sync gets the same Empty and drops it again",
+            booked
+                .get_partial(&CrsqlDbVersion(1))
+                .map(|p| p.seqs.clone())
+        );
+        assert!(booked.contains(CrsqlDbVersion(1), None));
+        drop(booked);
+
+        tripwire_tx.send(()).await.ok();
+        tripwire_worker.await;
+        handler.await?;
 
         Ok(())
     }
