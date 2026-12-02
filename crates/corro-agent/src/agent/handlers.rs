@@ -4,7 +4,7 @@
 
 use std::{
     cmp,
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use std::{
 use crate::{
     agent::{
         bi, bootstrap, uni,
-        util::{log_at_pow_10, process_multiple_changes},
+        util::{log_at_pow_10, process_multiple_changes, FailedChange},
         SyncClientError, ANNOUNCE_INTERVAL,
     },
     api::peer::parallel_sync,
@@ -23,7 +23,7 @@ use camino::Utf8Path;
 use corro_types::{
     actor::{Actor, ActorId},
     agent::{Agent, Bookie, SplitPool},
-    base::CrsqlSeq,
+    base::{CrsqlDbVersion, CrsqlSeq},
     broadcast::{BroadcastV1, ChangeSource, ChangeV1, FocaInput, PlumtreeUpdates},
     channel::CorroReceiver,
     config::BroadcastMethod,
@@ -701,7 +701,7 @@ struct HandleChangesState {
     queue: VecDeque<(ChangeV1, ChangeSource, Instant)>,
     buf_cost: usize,
     current_batch_size: usize,
-    processing_task: Option<JoinHandle<Result<(), corro_types::agent::ChangeError>>>,
+    processing_task: Option<JoinHandle<Result<Vec<FailedChange>, corro_types::agent::ChangeError>>>,
     max_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     drop_log_count: u64,
 
@@ -832,11 +832,14 @@ impl HandleChangesState {
         &mut self,
         agent: &Agent,
         bookie: &Bookie,
-        result: Result<Result<(), corro_types::agent::ChangeError>, tokio::task::JoinError>,
+        result: Result<
+            Result<Vec<FailedChange>, corro_types::agent::ChangeError>,
+            tokio::task::JoinError,
+        >,
     ) {
         // Handle task result
         match result {
-            Ok(Ok(())) => {
+            Ok(Ok(_)) => {
                 debug!("batch processing completed successfully");
             }
             Ok(Err(ref e)) => {
@@ -1019,6 +1022,10 @@ pub async fn handle_changes(
         0
     };
     let mut seen: IndexMap<_, RangeInclusiveSet<CrsqlSeq>> = IndexMap::new();
+    // Versions that failed to apply on their own and stay in the seen cache.
+    // Sync may deliver them again, broadcast copies are still dropped so a
+    // change this node can't apply isn't rebroadcast in a loop.
+    let mut failed: HashSet<(ActorId, CrsqlDbVersion)> = HashSet::new();
     let mut maintenance_interval = tokio::time::interval(maintenance_duration);
     maintenance_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -1036,6 +1043,7 @@ pub async fn handle_changes(
 
                 if seen.len() > max_seen_cache_len {
                     seen.drain(..seen.len() - keep_seen_cache_size);
+                    failed.retain(|key| seen.contains_key(key));
                 }
 
                 continue;
@@ -1043,6 +1051,14 @@ pub async fn handle_changes(
 
             // Processing task finished
             res = async { state.processing_task.as_mut().unwrap().await }, if state.processing_task.is_some() => {
+                // A changeset that failed on its own wasn't booked. Sync fetches
+                // it again, e.g. once a schema change has added the column it
+                // writes.
+                if let Ok(Ok(failed_changes)) = &res {
+                    for change in failed_changes {
+                        failed.extend(change.versions.into_iter().map(|v| (change.actor_id, v)));
+                    }
+                }
                 state.handle_task_completion(&agent, &bookie, res);
                 continue;
             },
@@ -1079,8 +1095,17 @@ pub async fn handle_changes(
             continue;
         }
 
+        let retry_failed = matches!(src, ChangeSource::Sync)
+            && change
+                .versions()
+                .all(|v| failed.contains(&(change.actor_id, v)));
+
         // Skip changes we've already seen recently in the seen cache
-        if let Some(mut seqs) = change.seqs() {
+        if retry_failed {
+            for v in change.versions() {
+                failed.remove(&(change.actor_id, v));
+            }
+        } else if let Some(mut seqs) = change.seqs() {
             let v = change.versions().start();
             if let Some(seen_seqs) = seen.get(&(change.actor_id, v)) {
                 if seqs.all(|seq| seen_seqs.contains(&seq)) {
@@ -1678,6 +1703,148 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_failed_version_applies_after_schema_change() -> eyre::Result<()> {
+        _ = tracing_subscriber::fmt::try_init();
+        let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+        let dir = tempfile::tempdir()?;
+
+        let config = Config::builder()
+            .db_path(dir.path().join("corrosion.db").display().to_string())
+            .gossip_addr("127.0.0.1:0".parse()?)
+            .api_addr("127.0.0.1:0".parse()?)
+            .build()?;
+
+        let (agent, agent_options) = setup(config, tripwire.clone()).await?;
+        execute_schema(&agent, vec![TEST_SCHEMA.to_owned()]).await?;
+
+        let writer = ActorId(uuid::Uuid::new_v4());
+        let other = ActorId(uuid::Uuid::new_v4());
+        let bookie = Bookie::new(Default::default());
+        let handler = tokio::spawn(handle_changes(
+            agent.clone(),
+            bookie.clone(),
+            agent_options.rx_changes,
+            tripwire,
+        ));
+
+        let change = |actor_id: ActorId, version: u64, cid: &str, src: ChangeSource| {
+            let crsql_row = Change {
+                table: TableName("tests".into()),
+                pk: pack_columns(&vec![(version as i64).into()])?,
+                cid: ColumnName(cid.into()),
+                val: "late".into(),
+                col_version: 1,
+                db_version: CrsqlDbVersion(version),
+                seq: CrsqlSeq(0),
+                site_id: actor_id.to_bytes(),
+                cl: 1,
+            };
+            Ok::<_, eyre::Report>((
+                ChangeV1 {
+                    actor_id,
+                    changeset: Changeset::Full {
+                        version: CrsqlDbVersion(version),
+                        changes: vec![crsql_row],
+                        seqs: dbsr!(0, 0),
+                        last_seq: CrsqlSeq(0),
+                        ts: Default::default(),
+                    },
+                },
+                src,
+                None,
+            ))
+        };
+
+        let booked = |actor_id: ActorId, version: u64| {
+            bookie
+                .get(&actor_id)
+                .is_some_and(|booked| booked.read().contains_version(&CrsqlDbVersion(version)))
+        };
+
+        // Changes are applied in order, so once `other` has `version` booked,
+        // everything sent before it has been tried.
+        let wait_for_other = |version: u64| {
+            timeout(Duration::from_secs(5), async move {
+                while !booked(other, version) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        // the writer already has the `extra` column, this node doesn't yet
+        let early = |src| change(writer, 1, "extra", src);
+        agent
+            .tx_changes()
+            .send(early(ChangeSource::Broadcast)?)
+            .await?;
+        agent
+            .tx_changes()
+            .send(change(other, 1, "text", ChangeSource::Broadcast)?)
+            .await?;
+        wait_for_other(1).await?;
+        assert!(
+            !booked(writer, 1),
+            "a change for an unknown column was applied"
+        );
+
+        execute_schema(
+            &agent,
+            vec![r#"
+                CREATE TABLE IF NOT EXISTS tests (
+                    id INTEGER NOT NULL PRIMARY KEY,
+                    text TEXT NOT NULL DEFAULT "",
+                    extra TEXT NOT NULL DEFAULT ""
+                ) WITHOUT ROWID;
+            "#
+            .to_owned()],
+        )
+        .await?;
+
+        // broadcast copies of a version that failed are still dropped as
+        // duplicates, so they aren't rebroadcast
+        agent
+            .tx_changes()
+            .send(early(ChangeSource::Broadcast)?)
+            .await?;
+        agent
+            .tx_changes()
+            .send(change(other, 2, "text", ChangeSource::Broadcast)?)
+            .await?;
+        wait_for_other(2).await?;
+        assert!(
+            !booked(writer, 1),
+            "a broadcast copy of a failed version was processed"
+        );
+
+        // the copy sync fetches gets through
+        agent.tx_changes().send(early(ChangeSource::Sync)?).await?;
+
+        let res = timeout(Duration::from_secs(5), async {
+            while !booked(writer, 1) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "the version that failed before the schema change was dropped as already seen"
+        );
+
+        let extra: String = agent.pool().read().await?.query_row(
+            "SELECT extra FROM tests WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(extra, "late");
+
+        tripwire_tx.send(()).await.ok();
+        tripwire_worker.await;
+        handler.await?;
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn ensure_vacuum_works() -> eyre::Result<()> {
         let tmpdir = tempfile::tempdir()?;
         let db_path = tmpdir.keep().join("db.sqlite");
@@ -2165,7 +2332,7 @@ mod tests {
         simulate_burst(&mut state, 2001);
         let task = state.processing_task.take().unwrap();
         let _ = task.await;
-        state.handle_task_completion(&agent, &bookie, Ok(Ok(())));
+        state.handle_task_completion(&agent, &bookie, Ok(Ok(vec![])));
         assert_eq!(state.current_batch_size, 2000);
         assert!(state.halved_at.is_none());
 
@@ -2179,7 +2346,7 @@ mod tests {
 
         // Phase 3: Grace period blocks re-inflation in handle_task_completion.
         // Queue up a burst that would normally drive calculate_batch_size way
-        // above 1000. Complete the currently-running task with Ok(Ok(())) —
+        // above 1000. Complete the currently-running task with Ok(Ok(vec![])) —
         // handle_task_completion's "immediate-after-completion" burst path
         // would normally set batch_size = calculate_batch_size(buf_cost) but
         // grace period clamps it to current_batch_size (1000).
@@ -2190,7 +2357,7 @@ mod tests {
         );
         let task = state.processing_task.take().unwrap();
         let _ = task.await;
-        state.handle_task_completion(&agent, &bookie, Ok(Ok(())));
+        state.handle_task_completion(&agent, &bookie, Ok(Ok(vec![])));
         assert_eq!(
             state.current_batch_size, 1000,
             "grace period must prevent inflation even on successful completion"
