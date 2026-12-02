@@ -23,3 +23,4 @@ pub mod vtab;
 pub use corro_base_types as base;
 pub mod sub_compiler;
 pub mod sub_matcher;
+pub mod sub_materialized;

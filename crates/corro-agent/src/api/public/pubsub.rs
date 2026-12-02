@@ -2789,8 +2789,8 @@ mod tests {
             .get(&s_join.sub_id)
             .expect("join subscription handle should exist");
         assert!(
-            !join_handle.is_session_driven(),
-            "JOIN query must fall back to the relational Matcher"
+            join_handle.is_session_driven(),
+            "JOIN query must also be driven by session deltas"
         );
         assert!(
             subs_dir.exists(),
