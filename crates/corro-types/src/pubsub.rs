@@ -1947,17 +1947,38 @@ fn extract_select_columns(select: &Select, schema: &Schema) -> Result<ParsedSele
     Ok(parsed)
 }
 
+/// Strip the quotes SQLite accepts around an identifier: "x", `x` or [x].
+fn unquote_ident(name: &str) -> String {
+    if let Some(inner) = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        return inner.to_owned();
+    }
+    unquote(name).unwrap_or_else(|_| name.to_owned())
+}
+
 fn insert_col(set: &mut HashSet<String>, schema: &Schema, tbl_name: &str, name: &str) {
     let table = schema.tables.get(tbl_name);
-    if let Some(generated) =
-        table.and_then(|tbl| tbl.columns.get(name).and_then(|col| col.generated.as_ref()))
-    {
+    // changes come with the column name from the schema, while the query can
+    // quote it or spell it in another case
+    let name = unquote_ident(name);
+    let name = table
+        .and_then(|tbl| {
+            tbl.columns
+                .keys()
+                .find(|col| col.eq_ignore_ascii_case(&name))
+        })
+        .cloned()
+        .unwrap_or(name);
+    if let Some(generated) = table.and_then(|tbl| {
+        tbl.columns
+            .get(&name)
+            .and_then(|col| col.generated.as_ref())
+    }) {
         // recursively check for generated columns
         for name in generated.from.iter() {
             insert_col(set, schema, tbl_name, name);
         }
     } else {
-        set.insert(name.to_owned());
+        set.insert(name);
     }
 }
 
@@ -1997,12 +2018,16 @@ fn extract_expr_columns(
         }
 
         Expr::Name(colname) => {
-            let check_col_name = unquote(&colname.0).ok().unwrap_or(colname.0.clone());
+            let check_col_name = unquote_ident(&colname.0);
 
             let mut found = None;
             for tbl in parsed.table_columns.keys() {
                 if let Some(tbl) = schema.tables.get(tbl) {
-                    if tbl.columns.contains_key(&check_col_name) {
+                    if tbl
+                        .columns
+                        .keys()
+                        .any(|col| col.eq_ignore_ascii_case(&check_col_name))
+                    {
                         if found.is_some() {
                             return Err(MatcherError::QualificationRequired {
                                 col_name: check_col_name,
@@ -2028,12 +2053,16 @@ fn extract_expr_columns(
         }
 
         Expr::Id(colname) => {
-            let check_col_name = unquote(&colname.0).ok().unwrap_or(colname.0.clone());
+            let check_col_name = unquote_ident(&colname.0);
 
             let mut found = None;
             for tbl in parsed.table_columns.keys() {
                 if let Some(tbl) = schema.tables.get(tbl) {
-                    if tbl.columns.contains_key(&check_col_name) {
+                    if tbl
+                        .columns
+                        .keys()
+                        .any(|col| col.eq_ignore_ascii_case(&check_col_name))
+                    {
                         if found.is_some() {
                             return Err(MatcherError::QualificationRequired {
                                 col_name: check_col_name,
