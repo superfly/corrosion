@@ -102,7 +102,7 @@ where
 
         // Execute whatever might mutate state data
         let ret = f(&tx)?;
-        if let Err(e) = crate::agent::gc_store::sync_merkle_after_tx(&*tx, &agent.schema().read()) {
+        if let Err(e) = crate::agent::gc_store::sync_merkle_after_tx(&tx, &agent.schema().read()) {
             warn!("failed to sync post-GC Merkle buckets on local tx: {e}");
         }
 

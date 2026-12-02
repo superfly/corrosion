@@ -215,7 +215,7 @@ async fn run_active_gc_cycle(agent: &Agent, transport: &Transport) -> eyre::Resu
 
     // Deterministic leader election: lowest ActorId among active members
     let min_peer_id = peers.iter().map(|(id, _)| *id).min();
-    let is_leader = min_peer_id.map_or(true, |min_peer| agent.actor_id() < min_peer);
+    let is_leader = min_peer_id.is_none_or(|min_peer| agent.actor_id() < min_peer);
 
     if is_leader {
         let mut local_knowledge = {
@@ -447,57 +447,55 @@ async fn run_quarantine_reconciliation(agent: &Agent, transport: &Transport) -> 
                 for (offset, peer_leaf) in leaf_hashes.iter().enumerate() {
                     let bucket_id = ((prefix_idx as u16) << 8) | (offset as u16);
                     if &local_tree.leaves[bucket_id as usize] != peer_leaf {
-                        if &local_tree.leaves[bucket_id as usize] != peer_leaf {
-                            let rows_reply = send_gc_rpc(
-                                agent,
-                                transport,
-                                peer_addr,
-                                SyncMessageV1::MerkleSync(MerkleSyncMsgV1::BucketRowsRequest {
-                                    table_name: table_name.clone(),
+                        let rows_reply = send_gc_rpc(
+                            agent,
+                            transport,
+                            peer_addr,
+                            SyncMessageV1::MerkleSync(MerkleSyncMsgV1::BucketRowsRequest {
+                                table_name: table_name.clone(),
+                                bucket_id,
+                            }),
+                        )
+                        .await?;
+
+                        if let Some(SyncMessageV1::MerkleSync(
+                            MerkleSyncMsgV1::BucketRowsResponse {
+                                rows,
+                                frontier: peer_frontier,
+                                ..
+                            },
+                        )) = rows_reply
+                        {
+                            let peer_rows: Vec<BaseSnapshotRow> = rows
+                                .into_iter()
+                                .map(|wr| BaseSnapshotRow {
+                                    pk_vals: wr.pk_vals.into_iter().map(Into::into).collect(),
+                                    non_pk_vals: wr
+                                        .non_pk_vals
+                                        .into_iter()
+                                        .map(Into::into)
+                                        .collect(),
+                                })
+                                .collect();
+
+                            let local_id = agent.actor_id();
+                            let mut conn = agent.pool().write_priority().await?;
+                            block_in_place(|| {
+                                let tx = conn.immediate_transaction()?;
+                                reconcile_bucket_snapshot(
+                                    &tx,
+                                    table_name,
+                                    pk_cols,
+                                    non_pk_cols,
+                                    &local_id,
+                                    &peer_frontier,
                                     bucket_id,
-                                }),
-                            )
-                            .await?;
-
-                            if let Some(SyncMessageV1::MerkleSync(
-                                MerkleSyncMsgV1::BucketRowsResponse {
-                                    rows,
-                                    frontier: peer_frontier,
-                                    ..
-                                },
-                            )) = rows_reply
-                            {
-                                let peer_rows: Vec<BaseSnapshotRow> = rows
-                                    .into_iter()
-                                    .map(|wr| BaseSnapshotRow {
-                                        pk_vals: wr.pk_vals.into_iter().map(Into::into).collect(),
-                                        non_pk_vals: wr
-                                            .non_pk_vals
-                                            .into_iter()
-                                            .map(Into::into)
-                                            .collect(),
-                                    })
-                                    .collect();
-
-                                let local_id = agent.actor_id();
-                                let mut conn = agent.pool().write_priority().await?;
-                                block_in_place(|| {
-                                    let tx = conn.immediate_transaction()?;
-                                    reconcile_bucket_snapshot(
-                                        &tx,
-                                        table_name,
-                                        pk_cols,
-                                        non_pk_cols,
-                                        &local_id,
-                                        &peer_frontier,
-                                        bucket_id,
-                                        &peer_rows,
-                                    )?;
-                                    tx.commit()?;
-                                    Ok::<_, crate::agent::gc_store::GcStoreError>(())
-                                })?;
-                                agent.gc_state().advance_frontier(peer_frontier);
-                            }
+                                    &peer_rows,
+                                )?;
+                                tx.commit()?;
+                                Ok::<_, crate::agent::gc_store::GcStoreError>(())
+                            })?;
+                            agent.gc_state().advance_frontier(peer_frontier);
                         }
                     }
                 }
