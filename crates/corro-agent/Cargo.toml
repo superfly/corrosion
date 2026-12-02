@@ -34,6 +34,7 @@ http-body-util = { version = "0.1", features = ["channel"] }
 hyper = { workspace = true }
 hyper-util.workspace = true
 itertools = { workspace = true }
+jiff = { workspace = true }
 metrics = { workspace = true }
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
@@ -57,7 +58,6 @@ sqlite-pool = { path = "../sqlite-pool" }
 strum = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-time = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }

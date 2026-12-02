@@ -25,7 +25,6 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use speedy::{Context, Readable, Reader, Writable, Writer};
-use time::OffsetDateTime;
 use tokio::{
     sync::{mpsc, oneshot},
     task::block_in_place,
@@ -721,9 +720,9 @@ pub enum TimestampParseError {
 pub struct Timestamp(pub NTP64);
 
 impl Timestamp {
-    pub fn to_time(&self) -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp(self.0.as_secs() as i64).unwrap()
-            + time::Duration::nanoseconds(self.0.subsec_nanos() as i64)
+    pub fn to_time(&self) -> jiff::Timestamp {
+        jiff::Timestamp::new(self.0.as_secs() as i64, self.0.subsec_nanos() as i32)
+            .expect("NTP64 seconds fit in a jiff::Timestamp")
     }
 
     pub fn to_ntp64(&self) -> NTP64 {
