@@ -270,11 +270,32 @@ impl ParsedCmd {
         )
     }
 
+    /// A full transaction rollback. `ROLLBACK TO [SAVEPOINT] name` is not one:
+    /// it only undoes part of the transaction and is passed through as is.
     pub fn is_rollback(&self) -> bool {
         matches!(
             self,
-            ParsedCmd::Sqlite(Cmd::Stmt(Stmt::Rollback { .. }))
-                | ParsedCmd::Postgres(PgStatement::Rollback { .. })
+            ParsedCmd::Sqlite(Cmd::Stmt(Stmt::Rollback {
+                savepoint_name: None,
+                ..
+            })) | ParsedCmd::Postgres(PgStatement::Rollback {
+                savepoint: None,
+                ..
+            })
+        )
+    }
+
+    /// `ROLLBACK TO [SAVEPOINT] name`
+    pub fn is_rollback_to_savepoint(&self) -> bool {
+        matches!(
+            self,
+            ParsedCmd::Sqlite(Cmd::Stmt(Stmt::Rollback {
+                savepoint_name: Some(_),
+                ..
+            })) | ParsedCmd::Postgres(PgStatement::Rollback {
+                savepoint: Some(_),
+                ..
+            })
         )
     }
 
@@ -1467,6 +1488,12 @@ impl TxState {
         } = self
         {
             *failed = true;
+        }
+    }
+
+    fn clear_failed(&mut self) {
+        if let TxState::Started { failed, .. } = self {
+            *failed = false;
         }
     }
 
@@ -4147,6 +4174,9 @@ impl<'conn> Session<'conn> {
             trace!("setting EXPLICIT tx");
             // explicit tx
             self.tx_state.start_explicit();
+        } else if cmd.is_rollback_to_savepoint() {
+            // like postgres, rolling back to a savepoint recovers a failed tx
+            self.tx_state.clear_failed();
         }
 
         Ok(())
@@ -4398,6 +4428,11 @@ impl<'conn> Session<'conn> {
             )
             .map_err(|_| QueryError::BackendResponseSendFailed)?;
 
+        if cmd.is_rollback_to_savepoint() {
+            // like postgres, rolling back to a savepoint recovers a failed tx
+            self.tx_state.clear_failed();
+        }
+
         Ok(())
     }
 
@@ -4433,7 +4468,7 @@ impl<'conn> Session<'conn> {
     }
 
     fn validate_transaction_command(&self, cmd: &ParsedCmd) -> Result<(), QueryError> {
-        if self.tx_state.is_failed() && !cmd.is_rollback() {
+        if self.tx_state.is_failed() && !cmd.is_rollback() && !cmd.is_rollback_to_savepoint() {
             return Err(QueryError::InFailedTransaction);
         }
 
