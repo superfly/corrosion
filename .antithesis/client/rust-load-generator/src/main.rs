@@ -324,15 +324,17 @@ async fn subscribe(cfg: CorrosionConfig, mut tripwire: Tripwire) -> eyre::Result
                         | corro_client::Error::Http(_)
                         | corro_client::Error::InvalidUri(_)
                 ) {
-                    block_in_place(|| {
-                        let db_path = storage.as_ref().unwrap().db_path();
-                        if let Err(e) = std::fs::remove_dir_all(db_path.parent().unwrap()) {
-                            error!("could not delete subscription path due to: {e}");
-                        }
-                    });
+                    if let Some(st) = storage.take() {
+                        block_in_place(|| {
+                            if let Some(dir) = st.db_path().parent() {
+                                if let Err(e) = std::fs::remove_dir_all(dir) {
+                                    error!("could not delete subscription path due to: {e}");
+                                }
+                            }
+                        });
+                    }
 
                     last_change_id = None;
-                    storage = None;
                 }
                 sleep(Duration::from_secs(1)).await;
                 continue;
