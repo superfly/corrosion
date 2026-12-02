@@ -1,94 +1,52 @@
-pub use corro_types::delta::{DeltaOp, RowDelta, TxDelta};
-use rusqlite::{
-    fallible_streaming_iterator::FallibleStreamingIterator,
-    session::{ChangesetIter, Operation, Session},
-    types::{Value, ValueRef},
-    Connection,
-};
-use std::io::Read;
+use corro_types::agent::Agent;
+use corro_types::delta::{TxDelta, TxSession};
+use rusqlite::Connection;
 use std::sync::Arc;
+use tracing::warn;
 
-pub struct TxSession<'conn> {
-    session: Session<'conn>,
-}
-
-impl<'conn> TxSession<'conn> {
-    /// Starts an SQLite session attached exclusively to user-defined application tables.
-    pub fn start(conn: &'conn Connection, user_tables: &[&str]) -> rusqlite::Result<Self> {
-        let mut session = Session::new(conn)?;
-        for table in user_tables {
-            session.attach(Some(*table))?;
-        }
-        Ok(Self { session })
+pub fn maybe_start_session(agent: &Agent, conn: &Connection) -> Option<TxSession> {
+    if agent.tx_deltas().receiver_count() == 0 {
+        return None;
     }
 
-    /// Extracts and decodes the binary changeset into structured `TxDelta` records.
-    pub fn extract_delta(&mut self, tx_seq: u64) -> rusqlite::Result<TxDelta> {
-        let mut buf = Vec::new();
-        self.session.changeset_strm(&mut buf)?;
+    let table_names: Vec<String> = {
+        let schema = agent.schema().read();
+        schema
+            .tables
+            .keys()
+            .filter(|name| !name.starts_with("__corro") && !name.starts_with("sqlite_"))
+            .cloned()
+            .collect()
+    };
 
-        let mut slice = buf.as_slice();
-        let mut reader: &mut dyn Read = &mut slice;
-        let mut iter = ChangesetIter::start_strm(&&mut reader)?;
+    if table_names.is_empty() {
+        return None;
+    }
 
-        let mut changes = Vec::new();
-        while let Some(item) = iter.next()? {
-            let header = item.op()?;
-            let table: Arc<str> = Arc::from(header.table_name());
-            let col_count = header.column_count();
-
-            match header.operation_type() {
-                Operation::Insert => {
-                    let mut new_values = Vec::with_capacity(col_count);
-                    for i in 0..col_count {
-                        let val = item.new_value(i).map(to_owned_value).unwrap_or(Value::Null);
-                        new_values.push(val);
-                    }
-                    changes.push(RowDelta {
-                        table,
-                        op: DeltaOp::Insert { new_values },
-                    });
-                }
-                Operation::Delete => {
-                    let mut old_values = Vec::with_capacity(col_count);
-                    for i in 0..col_count {
-                        let val = item.old_value(i).map(to_owned_value).unwrap_or(Value::Null);
-                        old_values.push(val);
-                    }
-                    changes.push(RowDelta {
-                        table,
-                        op: DeltaOp::Delete { old_values },
-                    });
-                }
-                Operation::Update => {
-                    let mut old_values = Vec::with_capacity(col_count);
-                    let mut new_values = Vec::with_capacity(col_count);
-                    for i in 0..col_count {
-                        old_values.push(item.old_value(i).ok().map(to_owned_value));
-                        new_values.push(item.new_value(i).ok().map(to_owned_value));
-                    }
-                    changes.push(RowDelta {
-                        table,
-                        op: DeltaOp::Update {
-                            old_values,
-                            new_values,
-                        },
-                    });
-                }
-            }
+    let refs: Vec<&str> = table_names.iter().map(String::as_str).collect();
+    match TxSession::start(conn, &refs) {
+        Ok(session) => Some(session),
+        Err(e) => {
+            warn!("failed to start sqlite session for delta capture: {e}");
+            None
         }
-
-        Ok(TxDelta { tx_seq, changes })
     }
 }
 
-#[inline]
-fn to_owned_value(v: ValueRef<'_>) -> Value {
-    match v {
-        ValueRef::Null => Value::Null,
-        ValueRef::Integer(i) => Value::Integer(i),
-        ValueRef::Real(f) => Value::Real(f),
-        ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
-        ValueRef::Blob(b) => Value::Blob(b.to_vec()),
+pub fn maybe_extract_delta(session: Option<&mut TxSession>, tx_id: u64) -> Option<TxDelta> {
+    let session = session?;
+    match session.extract_delta(tx_id) {
+        Ok(delta) if !delta.changes.is_empty() => Some(delta),
+        Ok(_) => None,
+        Err(e) => {
+            warn!("failed to extract sqlite session delta: {e}");
+            None
+        }
+    }
+}
+
+pub fn publish_delta(agent: &Agent, delta: Option<TxDelta>) {
+    if let Some(delta) = delta {
+        let _ = agent.tx_deltas().send(Arc::new(delta));
     }
 }
