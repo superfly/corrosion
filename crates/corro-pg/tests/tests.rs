@@ -1055,6 +1055,88 @@ async fn test_pg_transaction_finalization_failures_recover() {
     wait_for_all_pending_handles().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pg_commit_of_failed_transaction_rolls_back() {
+    let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+    let (ta, server) = setup_pg_test_server(tripwire, None).await;
+    let conn_str = format!(
+        "host={} port={} user=testuser",
+        server.local_addr.ip(),
+        server.local_addr.port()
+    );
+    let (mut client, client_conn) = tokio_postgres::connect(&conn_str, NoTls).await.unwrap();
+    tokio::spawn(client_conn);
+
+    // Transaction::commit considers the transaction done once COMMIT is sent,
+    // so it never sends a ROLLBACK after it
+    let tx = client.transaction().await.unwrap();
+    tx.execute("INSERT INTO kitchensink (id) VALUES (1)", &[])
+        .await
+        .unwrap();
+    tx.execute("INSERT INTO kitchensink (id) VALUES (1)", &[])
+        .await
+        .unwrap_err();
+    tx.commit().await.unwrap();
+
+    // same through the extended protocol
+    client.execute("BEGIN", &[]).await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (2)", &[])
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (2)", &[])
+        .await
+        .unwrap_err();
+    client.execute("COMMIT", &[]).await.unwrap();
+
+    // END is the same as COMMIT
+    client.batch_execute("BEGIN").await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (3)", &[])
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (3)", &[])
+        .await
+        .unwrap_err();
+    client.batch_execute("END").await.unwrap();
+
+    // a COMMIT prepared before the transaction failed
+    let commit = client.prepare("COMMIT").await.unwrap();
+    client.batch_execute("BEGIN").await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (4)", &[])
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (4)", &[])
+        .await
+        .unwrap_err();
+    client.execute(&commit, &[]).await.unwrap();
+
+    // every transaction was rolled back and the connection is usable
+    let row = client
+        .query_one("SELECT count(*) FROM kitchensink", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 0);
+
+    // and the write permit was released
+    let permit = tokio::time::timeout(
+        Duration::from_secs(5),
+        ta.agent.write_sema().clone().acquire_owned(),
+    )
+    .await
+    .expect("write permit still held after COMMIT of a failed transaction")
+    .unwrap();
+    drop(permit);
+
+    tripwire_tx.send(()).await.ok();
+    tripwire_worker.await;
+    wait_for_all_pending_handles().await;
+}
+
 #[tracing_test::traced_test]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pg_readonly() {

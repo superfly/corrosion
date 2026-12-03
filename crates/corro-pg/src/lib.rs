@@ -4042,13 +4042,17 @@ impl<'conn> Session<'conn> {
             trace!("committed IMPLICIT tx");
         }
 
-        let tag = cmd.tag();
+        let mut tag = cmd.tag();
 
         let mut changes = 0usize;
 
         let count = if cmd.is_begin() {
             self.conn.execute_batch("BEGIN")?;
             self.tx_state.start_explicit();
+            0
+        } else if cmd.is_commit() && self.tx_state.is_failed() {
+            self.rollback_tx()?;
+            tag = StmtTag::Rollback;
             0
         } else if cmd.is_commit() {
             self.commit_tx()?;
@@ -4190,12 +4194,15 @@ impl<'conn> Session<'conn> {
             }
         }
 
-        let tag = cmd.tag();
+        let mut tag = cmd.tag();
 
         let mut count = 0;
         let mut changes = 0usize;
 
-        if cmd.is_commit() {
+        if cmd.is_commit() && self.tx_state.is_failed() {
+            self.rollback_tx()?;
+            tag = StmtTag::Rollback;
+        } else if cmd.is_commit() {
             self.commit_tx()?;
         } else if cmd.is_rollback() {
             self.rollback_tx()?;
@@ -4433,7 +4440,8 @@ impl<'conn> Session<'conn> {
     }
 
     fn validate_transaction_command(&self, cmd: &ParsedCmd) -> Result<(), QueryError> {
-        if self.tx_state.is_failed() && !cmd.is_rollback() {
+        // like postgres, COMMIT ends a failed transaction by rolling it back
+        if self.tx_state.is_failed() && !cmd.is_rollback() && !cmd.is_commit() {
             return Err(QueryError::InFailedTransaction);
         }
 
