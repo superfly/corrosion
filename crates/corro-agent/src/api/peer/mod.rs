@@ -1087,12 +1087,44 @@ pub async fn parallel_sync(
                     let their_sync_state = match timeout(Duration::from_secs(2), read_sync_msg(&mut read)).instrument(info_span!("read_sync_state")).await.map_err(SyncRecvError::from)?? {
                         Some(SyncMessage::V1(SyncMessageV1::State(state))) => state,
                         Some(SyncMessage::V1(SyncMessageV1::Rejection(rejection))) => {
+                            if let SyncRejectionV1::StaleGcFrontier { expected_epoch } = &rejection {
+                                if agent.gc_state().current_frontier().epoch < *expected_epoch {
+                                    warn!(
+                                        %actor_id,
+                                        local_epoch = agent.gc_state().current_frontier().epoch,
+                                        expected_epoch,
+                                        "peer rejected sync with StaleGcFrontier; entering Admission Quarantine"
+                                    );
+                                    agent.gc_state().set_quarantined(true);
+                                }
+                            }
                             return Err(rejection.into())
                         }
                         Some(_) => return Err(SyncRecvError::ExpectedSyncState.into()),
                         None => return Err(SyncRecvError::UnexpectedEndOfStream.into()),
                     };
                     trace!(%actor_id, self_actor_id = %agent.actor_id(), "read state payload: {their_sync_state:?}");
+
+                        if let (Some(their_epoch), Some(their_hash)) =
+        (their_sync_state.gc_epoch, their_sync_state.gc_frontier_hash)
+    {
+        if !agent.gc_state().matches_or_previous_hash(&their_hash) {
+            let local_epoch = agent.gc_state().current_frontier().epoch;
+            if local_epoch < their_epoch {
+                warn!(
+                    %actor_id,
+                    local_epoch,
+                    their_epoch,
+                    "detected stale local GC frontier during sync handshake; entering Admission Quarantine"
+                );
+                agent.gc_state().set_quarantined(true);
+            }
+            return Err(SyncRejectionV1::StaleGcFrontier {
+                expected_epoch: std::cmp::max(local_epoch, their_epoch),
+            }
+            .into());
+        }
+    }
 
                     match timeout(Duration::from_secs(2), read_sync_msg(&mut read)).instrument(info_span!("read_sync_clock")).await.map_err(SyncRecvError::from)??  {
                         Some(SyncMessage::V1(SyncMessageV1::Clock(ts))) => {
@@ -1405,6 +1437,14 @@ pub async fn parallel_sync(
                             warn!(%actor_id, "received sync compressed change unexpectedly, ignoring");
                             continue
                         },
+                                SyncMessage::V1(SyncMessageV1::GcControl(ctrl)) => {
+    debug!(%actor_id, ?ctrl, "received GC control message");
+    continue;
+}
+SyncMessage::V1(SyncMessageV1::MerkleSync(merkle_msg)) => {
+    debug!(%actor_id, ?merkle_msg, "received Merkle anti-entropy message");
+    continue;
+}
                     },
                 }
             }
@@ -1526,7 +1566,10 @@ pub async fn serve_sync(
         }
     };
 
-    let sync_state = generate_sync(bookie, agent.actor_id()).await;
+    let mut sync_state = generate_sync(bookie, agent.actor_id()).await;
+    let gc_frontier = agent.gc_state().current_frontier();
+    sync_state.gc_epoch = Some(gc_frontier.epoch);
+    sync_state.gc_frontier_hash = Some(gc_frontier.hash());
 
     // first, send the current sync state
     encode_write_sync_msg(
@@ -1565,7 +1608,7 @@ pub async fn serve_sync(
     let (tx, mut rx) = mpsc::channel::<SyncMessage>(256);
 
     tokio::spawn(
-        process_sync(agent.pool().clone(), bookie.clone(), tx, rx_need)
+        process_sync(agent.pool().clone(), bookie.clone(), tx.clone(), rx_need)
             .instrument(info_span!("process_sync"))
             .inspect_err(|e| error!("could not process sync request: {e}")),
     );
@@ -1700,6 +1743,18 @@ pub async fn serve_sync(
                             warn!(actor_id = %their_actor_id, "received sync compressed change unexpectedly, ignoring");
                             continue
                         },
+                                SyncMessage::V1(SyncMessageV1::GcControl(ctrl)) => {
+    if let Some(reply) = crate::agent::gc_worker::handle_gc_control_msg(agent, ctrl).await {
+        let _ = tx.send(SyncMessage::V1(SyncMessageV1::GcControl(reply))).await;
+    }
+    continue;
+}
+SyncMessage::V1(SyncMessageV1::MerkleSync(merkle_msg)) => {
+    if let Some(reply) = crate::agent::gc_worker::handle_merkle_sync_msg(agent, merkle_msg).await {
+        let _ = tx.send(SyncMessage::V1(SyncMessageV1::MerkleSync(reply))).await;
+    }
+    continue;
+}
                     },
                 }
             }
@@ -2568,6 +2623,83 @@ mod tests {
         assert_eq!(
             server_conn_peer_id[0],
             rustls::pki_types::CertificateDer::from_pem_slice(client_cert_signed.as_bytes())?,
+        );
+
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_stale_gc_frontier_triggers_quarantine_and_blocks_writes() -> eyre::Result<()> {
+        _ = tracing_subscriber::fmt::try_init();
+
+        let (tripwire, _tripwire_worker, _tripwire_tx) = Tripwire::new_simple();
+
+        // 1. Launch Healthy Node (ta1), seed initial state, and advance its GC frontier to epoch 1
+        let ta1 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+        let (st, _) = api_v1_transactions(
+            Extension(ta1.agent.clone()),
+            axum::extract::Query(TimeoutParams { timeout: None }),
+            axum::Json(vec![Statement::WithParams(
+                "INSERT INTO testsblob (id, text) VALUES (?, ?)".into(),
+                vec!["seed-id".into(), "seed-val".into()],
+            )]),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let mut watermarks = std::collections::BTreeMap::new();
+        watermarks.insert(ta1.agent.actor_id(), CrsqlDbVersion(50));
+        let advanced_frontier = corro_types::gc::GcFrontier::new(1, watermarks);
+        ta1.agent.gc_state().advance_frontier(advanced_frontier);
+
+        // 2. Launch Stale Backup Node (ta2) still on epoch 0
+        let ta2 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+        let (rtt_tx, _rtt_rx) = tokio::sync::mpsc::channel(10);
+        let ta2_transport = Transport::new(&ta2.config.gossip, rtt_tx).await?;
+
+        assert!(
+            !ta2.agent.gc_state().is_quarantined(),
+            "Node starts unquarantined before discovering peer frontier"
+        );
+
+        // 3. Attempt normal QUIC sync from ta2 -> ta1; handshake must reject with StaleGcFrontier and quarantine ta2
+        let members = vec![(ta1.agent.actor_id(), ta1.agent.gossip_addr())];
+        let _sync_res =
+            parallel_sync(&ta2.agent, &ta2_transport, members, Default::default()).await;
+
+        // 4. Verify ta2 automatically entered Admission Quarantine
+        assert!(
+            ta2.agent.gc_state().is_quarantined(),
+            "Stale node must enter Admission Quarantine immediately upon handshake mismatch"
+        );
+
+        // 5. Verify public HTTP write endpoint rejects writes with 503 Service Unavailable during quarantine
+        let (status_code, body) = api_v1_transactions(
+            Extension(ta2.agent.clone()),
+            axum::extract::Query(TimeoutParams { timeout: None }),
+            axum::Json(vec![Statement::WithParams(
+                "INSERT INTO testsblob (id, text) VALUES (?, ?)".into(),
+                vec!["blocked-id".into(), "should-fail".into()],
+            )]),
+        )
+        .await;
+        assert_eq!(
+            status_code,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Quarantined node must reject local writes with 503: {body:?}"
+        );
+
+        // 6. Simulate Merkle reconciliation completion: lift quarantine and advance frontier
+        ta2.agent
+            .gc_state()
+            .advance_frontier(ta1.agent.gc_state().current_frontier());
+        ta2.agent.gc_state().set_quarantined(false);
+
+        // 7. Subsequent QUIC sync now succeeds cleanly
+        let members = vec![(ta1.agent.actor_id(), ta1.agent.gossip_addr())];
+        let sync_ok = parallel_sync(&ta2.agent, &ta2_transport, members, Default::default()).await;
+        assert!(
+            sync_ok.is_ok(),
+            "Sync must succeed once frontiers converge: {sync_ok:?}"
         );
 
         Ok(())

@@ -107,6 +107,7 @@ pub struct AgentInner {
     actor_id: ActorId,
     pool: SplitPool,
     config: ArcSwap<Config>,
+    gc_state: crate::gc::GcRuntimeState,
     gossip_addr: SocketAddr,
     external_addr: Option<SocketAddr>,
     api_addr: SocketAddr,
@@ -149,6 +150,7 @@ impl Agent {
             actor_id: config.actor_id,
             pool: config.pool,
             config: config.config,
+            gc_state: crate::gc::GcRuntimeState::default(),
             gossip_addr: config.gossip_addr,
             external_addr: config.external_addr,
             api_addr: config.api_addr,
@@ -349,6 +351,10 @@ impl Agent {
         self.0.config.load().gossip.member_id
     }
 
+    pub fn gc_state(&self) -> &crate::gc::GcRuntimeState {
+        &self.0.gc_state
+    }
+
     pub fn update_clock_with_timestamp(
         &self,
         actor_id: ActorId,
@@ -493,6 +499,27 @@ fn init_migration(tx: &Transaction) -> rusqlite::Result<()> {
                 end INTEGER NOT NULL,
 
                 PRIMARY KEY (actor_id, start)
+            ) WITHOUT ROWID;
+
+            -- Active GC consensus state and committed frontier
+            CREATE TABLE IF NOT EXISTS __corro_gc_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                current_epoch INTEGER NOT NULL DEFAULT 0,
+                committed_frontier BLOB NOT NULL,
+                committed_frontier_hash BLOB NOT NULL,
+                pending_epoch INTEGER,
+                pending_frontier BLOB,
+                pending_expires_at INTEGER
+            ) WITHOUT ROWID;
+
+            -- Hexary Merkle Trie leaf buckets per replicated table (Base Snapshot fingerprint)
+            CREATE TABLE IF NOT EXISTS __corro_gc_merkle (
+                table_name TEXT NOT NULL,
+                bucket_id INTEGER NOT NULL,
+                bucket_hash BLOB NOT NULL,
+                row_count INTEGER NOT NULL DEFAULT 0,
+
+                PRIMARY KEY (table_name, bucket_id)
             ) WITHOUT ROWID;
         "#,
     )?;

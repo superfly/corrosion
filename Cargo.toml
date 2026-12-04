@@ -21,6 +21,7 @@ deadpool = "0.12.0"
 deadpool-sqlite = "0.12.0"
 papaya = "0.2.3"
 bincode = "2.0"
+blake3 = "1.5"
 build-info = "0.0.35"
 build-info-build = { version = "0.0.35" }
 bytes = "1.4.0"

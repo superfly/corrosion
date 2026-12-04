@@ -102,6 +102,9 @@ where
 
         // Execute whatever might mutate state data
         let ret = f(&tx)?;
+        if let Err(e) = crate::agent::gc_store::sync_merkle_after_tx(&tx, &agent.schema().read()) {
+            warn!("failed to sync post-GC Merkle buckets on local tx: {e}");
+        }
 
         let insert_info = insert_local_changes(agent, &tx, &mut book_writer)?;
         tx.commit().map_err(|source| {
@@ -214,6 +217,19 @@ pub async fn api_v1_transactions(
     axum::extract::Json(statements): axum::extract::Json<Vec<Statement>>,
 ) -> (StatusCode, axum::Json<ExecResponse>) {
     let actor_id = agent.actor_id().to_string();
+    if agent.gc_state().is_quarantined() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(ExecResponse {
+                results: vec![ExecResult::Error {
+                    error: "node is in GC admission quarantine reconciling base snapshot".into(),
+                }],
+                time: 0.0,
+                version: None,
+                actor_id: Some(agent.actor_id().to_string()),
+            }),
+        );
+    }
     if statements.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
