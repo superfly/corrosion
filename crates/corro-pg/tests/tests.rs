@@ -963,6 +963,112 @@ async fn test_pg_ast_rollback_handling() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_pg_rollback_to_savepoint() {
+    let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+    let (_ta, server) = setup_pg_test_server(tripwire, None).await;
+    let conn_str = format!(
+        "host={} port={} user=testuser",
+        server.local_addr.ip(),
+        server.local_addr.port()
+    );
+    let (client, client_conn) = tokio_postgres::connect(&conn_str, NoTls).await.unwrap();
+    tokio::spawn(client_conn);
+
+    // simple query mode
+    client.batch_execute("BEGIN").await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (1)", &[])
+        .await
+        .unwrap();
+    client.batch_execute("SAVEPOINT sp1").await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (2)", &[])
+        .await
+        .unwrap();
+    client
+        .batch_execute("ROLLBACK TO SAVEPOINT sp1")
+        .await
+        .unwrap();
+    // tx is still open: this insert must be committed along with id 1
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (3)", &[])
+        .await
+        .unwrap();
+    client.batch_execute("COMMIT").await.unwrap();
+
+    let ids: Vec<i64> = client
+        .query("SELECT id FROM kitchensink ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(ids, vec![1, 3]);
+
+    // extended query mode
+    client.execute("BEGIN", &[]).await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (4)", &[])
+        .await
+        .unwrap();
+    client.execute("SAVEPOINT sp2", &[]).await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (5)", &[])
+        .await
+        .unwrap();
+    client.execute("ROLLBACK TO sp2", &[]).await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (6)", &[])
+        .await
+        .unwrap();
+    client.execute("COMMIT", &[]).await.unwrap();
+
+    let ids: Vec<i64> = client
+        .query("SELECT id FROM kitchensink ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(ids, vec![1, 3, 4, 6]);
+
+    // rolling back to a savepoint recovers a failed tx
+    client.batch_execute("BEGIN").await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (7)", &[])
+        .await
+        .unwrap();
+    client.batch_execute("SAVEPOINT sp3").await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (7)", &[])
+        .await
+        .unwrap_err();
+    let error = client.query_one("SELECT 1", &[]).await.unwrap_err();
+    assert_eq!(error.as_db_error().unwrap().code().code(), "25P02");
+
+    client.batch_execute("ROLLBACK TO sp3").await.unwrap();
+    client.query_one("SELECT 1", &[]).await.unwrap();
+    client
+        .execute("INSERT INTO kitchensink (id) VALUES (8)", &[])
+        .await
+        .unwrap();
+    client.batch_execute("COMMIT").await.unwrap();
+
+    let ids: Vec<i64> = client
+        .query("SELECT id FROM kitchensink ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(ids, vec![1, 3, 4, 6, 7, 8]);
+
+    tripwire_tx.send(()).await.ok();
+    tripwire_worker.await;
+    wait_for_all_pending_handles().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_pg_transaction_finalization_failures_recover() {
     let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
     let (ta, server) = setup_pg_test_server(tripwire, None).await;
@@ -1055,7 +1161,6 @@ async fn test_pg_transaction_finalization_failures_recover() {
     wait_for_all_pending_handles().await;
 }
 
-#[tracing_test::traced_test]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pg_readonly() {
     let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
@@ -1129,7 +1234,6 @@ async fn test_pg_readonly() {
     wait_for_all_pending_handles().await;
 }
 
-#[tracing_test::traced_test]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pg_corrrosion_shutdown() {
     let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
