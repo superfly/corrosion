@@ -24,6 +24,7 @@ config = { workspace = true }
 corro-types = { path = "../corro-types" }
 corro-utils = { path = "../corro-utils" }
 eyre = { workspace = true }
+fallible-iterator = { workspace = true }
 foca = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
