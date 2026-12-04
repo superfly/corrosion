@@ -32,6 +32,7 @@ futures = { workspace = true }
 hex = { workspace = true }
 indexmap = { workspace = true }
 itertools = { workspace = true }
+jiff = { workspace = true }
 metrics = { workspace = true }
 once_cell = { workspace = true }
 opentelemetry = { workspace = true }
