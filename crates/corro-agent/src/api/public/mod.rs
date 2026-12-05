@@ -85,6 +85,7 @@ where
 
         let timeout = timeout.map(Duration::from_secs);
         let tx = InterruptibleTransaction::new(tx, timeout, "query_endpoint");
+        let mut delta_session = crate::agent::session_capture::maybe_start_session(agent, &tx);
 
         let _ = tx
             .prepare_cached("SELECT crsql_set_ts(?)")
@@ -104,6 +105,14 @@ where
         let ret = f(&tx)?;
 
         let insert_info = insert_local_changes(agent, &tx, &mut book_writer)?;
+        let tx_delta = crate::agent::session_capture::maybe_extract_delta(
+            delta_session.as_mut(),
+            insert_info
+                .as_ref()
+                .map(|info| info.db_version.0)
+                .unwrap_or(0),
+        );
+        drop(delta_session);
         tx.commit().map_err(|source| {
             let ce = ChangeError::Rusqlite {
                 source,
@@ -117,6 +126,7 @@ where
             ce
         })?;
 
+        crate::agent::session_capture::publish_delta(agent, tx_delta);
         let elapsed = start.elapsed();
         histogram!("corro.agent.changes.processing.time.seconds", "source" => "local")
             .record(start.elapsed());

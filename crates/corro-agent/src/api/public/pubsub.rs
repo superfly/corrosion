@@ -2686,4 +2686,117 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_in_memory_session_sub_zero_disk_and_join_fallback() -> eyre::Result<()> {
+        _ = tracing_subscriber::fmt::try_init();
+        let test = PubSubTest::with_n_agents(1).await?;
+        let agent = &test.agents[0];
+        let subs_dir = agent.ta.agent.config().db.subscriptions_path();
+
+        let data = [
+            vec!["svc-1".into(), "alpha".into()],
+            vec!["svc-2".into(), "beta".into()],
+        ];
+        agent.insert_test_data(&data).await?;
+
+        // 1. Eligible single-table filtered query must run in-memory without creating sub.sqlite on disk
+        let filtered_q = corro_types::api::Statement::Simple(
+            "SELECT id, text FROM tests WHERE text = 'beta'".into(),
+        );
+        let mut s_mem = agent
+            .subscribe_to_test_table(
+                SubParams {
+                    from: None,
+                    skip_rows: false,
+                },
+                Either::Left(filtered_q),
+            )
+            .await?;
+
+        s_mem
+            .assert_initial_query_results(
+                vec!["id".into(), "text".into()],
+                vec![(RowId(1), &data[1])],
+                0.into(),
+            )
+            .await;
+
+        let handle = agent
+            .ta
+            .agent
+            .subs_manager()
+            .get(&s_mem.sub_id)
+            .expect("session subscription handle should exist");
+        assert!(
+            handle.is_session_driven(),
+            "filtered single-table query must use the in-memory session matcher"
+        );
+        assert!(
+            !std::path::Path::new(handle.subs_path()).exists(),
+            "in-memory session subscription must NOT create a directory or sub.sqlite on disk"
+        );
+
+        // Update svc-1 so it enters the WHERE predicate -> ChangeType::Insert
+        agent.ta.agent.pool().write_normal().await?;
+        let updated_svc1 = vec!["svc-1".into(), "beta".into()];
+        agent
+            .update_test_data(std::slice::from_ref(&updated_svc1))
+            .await?;
+
+        s_mem
+            .assert_updates(vec![(
+                ChangeType::Insert,
+                RowId(2),
+                ChangeId(1),
+                &updated_svc1,
+            )])
+            .await;
+
+        // Update svc-1 so it leaves the WHERE predicate -> ChangeType::Delete
+        let left_svc1: Vec<SqliteValue> = vec!["svc-1".into(), "gamma".into()];
+        agent
+            .update_test_data(std::slice::from_ref(&left_svc1))
+            .await?;
+
+        s_mem
+            .assert_updates(vec![(
+                ChangeType::Delete,
+                RowId(2),
+                ChangeId(2),
+                &updated_svc1,
+            )])
+            .await;
+
+        // 2. Complex JOIN query must seamlessly fall back to the relational Matcher
+        let join_q = corro_types::api::Statement::Simple(
+            "SELECT t1.id, t2.text FROM tests t1 JOIN tests t2 ON t1.id = t2.id".into(),
+        );
+        let s_join = agent
+            .subscribe_to_test_table(
+                SubParams {
+                    from: None,
+                    skip_rows: false,
+                },
+                Either::Left(join_q),
+            )
+            .await?;
+
+        let join_handle = agent
+            .ta
+            .agent
+            .subs_manager()
+            .get(&s_join.sub_id)
+            .expect("join subscription handle should exist");
+        assert!(
+            join_handle.is_session_driven(),
+            "JOIN query must also be driven by session deltas"
+        );
+        assert!(
+            subs_dir.exists(),
+            "relational fallback should create subscription directory on disk"
+        );
+
+        Ok(())
+    }
 }
