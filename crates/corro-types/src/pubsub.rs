@@ -269,6 +269,8 @@ struct InnerMatcherHandle {
     hash: String,
     pool: sqlite_pool::RusqlitePool,
     parsed: ParsedSelect,
+    /// tables of which the query only references primary key columns
+    pk_only_tables: HashSet<String>,
     col_names: Vec<ColumnName>,
     cancel: CancellationToken,
     changes_tx: mpsc::Sender<MatchCandidates>,
@@ -363,13 +365,19 @@ impl Handle for MatcherHandle {
             return false;
         }
 
-        // don't consider changes that don't have both the table + col in the matcher query
+        // don't consider changes that don't have both the table + col in the matcher query.
+        // Inserts only carry non-key columns, so if the query references nothing but
+        // the key of a table, any of its columns has to match.
         if !self
             .inner
             .parsed
             .table_columns
             .get(change.table.as_str())
-            .map(|cols| change.column.is_crsql_sentinel() || cols.contains(change.column.as_str()))
+            .map(|cols| {
+                change.column.is_crsql_sentinel()
+                    || cols.contains(change.column.as_str())
+                    || self.inner.pk_only_tables.contains(change.table.as_str())
+            })
             .unwrap_or_default()
         {
             trace!("could not match against parsed query table and columns");
@@ -855,6 +863,18 @@ impl Matcher {
             });
         }
 
+        let pk_only_tables = parsed
+            .table_columns
+            .iter()
+            .filter(|(tbl_name, cols)| {
+                schema
+                    .tables
+                    .get(*tbl_name)
+                    .is_some_and(|table| cols.iter().all(|col| table.pk.contains(col)))
+            })
+            .map(|(tbl_name, _cols)| tbl_name.clone())
+            .collect();
+
         let handle = MatcherHandle {
             inner: Arc::new(InnerMatcherHandle {
                 id,
@@ -866,6 +886,7 @@ impl Matcher {
                     .create_pool()
                     .expect("could not build pool, this can't fail because we specified a runtime"),
                 parsed: parsed.clone(),
+                pk_only_tables,
                 col_names: col_names.clone(),
                 cancel: cancel.clone(),
                 last_change_rx,
@@ -2615,6 +2636,64 @@ mod tests {
             subs.remove(&handle.id());
         }
 
+        tripwire_tx.send(()).await.ok();
+        tripwire_worker.await;
+        wait_for_all_pending_handles().await;
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_filter_matches_insert_on_pk_only_table(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+        let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+        let schema_sql =
+            "CREATE TABLE apps (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL DEFAULT '');";
+        let mut schema = parse_sql(schema_sql)?;
+
+        let subs = SubsManager::default();
+
+        let tmpdir = TempDir::new(tempfile::tempdir()?);
+        let db_path = tmpdir.path().join("test.db");
+        let subscriptions_path: Utf8PathBuf =
+            tmpdir.path().join("subs").display().to_string().into();
+
+        let pool = SplitPool::create(db_path, Arc::new(Semaphore::new(1)), -1048576).await?;
+        let clock = Arc::new(uhlc::HLC::default());
+
+        let mut conn = pool.write_priority().await?;
+        setup_conn(&conn)?;
+        migrate(clock, &mut conn)?;
+        let tx = conn.transaction()?;
+        apply_schema(&tx, &Schema::default(), &mut schema)?;
+        tx.commit()?;
+
+        let (handle, _) = subs.get_or_insert(
+            "SELECT id FROM apps",
+            subscriptions_path.as_path(),
+            &schema,
+            &pool,
+            tripwire.clone(),
+        )?;
+
+        // an insert only produces changes for the non-key columns
+        conn.execute("INSERT INTO apps (id, name) VALUES ('app-1', 'one')", ())?;
+
+        let mut candidates = MatchCandidates::new();
+        {
+            let mut prepped = conn.prepare(
+                r#"SELECT "table", pk, cid, val, col_version, db_version, seq, site_id, cl FROM crsql_changes"#,
+            )?;
+            for change in prepped.query_map((), row_to_change)? {
+                handle.filter_matchable_change(&mut candidates, (&change?).into());
+            }
+        }
+
+        assert_eq!(candidates.get("apps").map(|pks| pks.len()), Some(1));
+
+        drop(conn);
+        handle.cleanup().await;
+        subs.remove(&handle.id());
         tripwire_tx.send(()).await.ok();
         tripwire_worker.await;
         wait_for_all_pending_handles().await;
