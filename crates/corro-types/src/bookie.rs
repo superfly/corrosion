@@ -463,6 +463,11 @@ impl BookedVersions {
             processed
                 .iter()
                 .fold(BTreeMap::new(), |mut acc, (versions, partial)| {
+                    // a chunk must not make a version partial again when the
+                    // same batch applied or cleared all of it
+                    if complete_versions.contains(&versions.start()) {
+                        return acc;
+                    }
                     if let Some(p) = partial {
                         acc.entry(versions.start())
                             .and_modify(|existing: &mut PartialVersion| {
