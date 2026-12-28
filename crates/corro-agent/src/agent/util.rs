@@ -1168,13 +1168,23 @@ pub async fn process_fully_buffered_changes(
     Ok(rows_impacted)
 }
 
+/// A changeset from a batch that could not be applied, for example because it
+/// writes to a column this node doesn't have yet. None of it is booked.
+#[derive(Debug)]
+pub struct FailedChange {
+    pub actor_id: ActorId,
+    pub versions: CrsqlDbVersionRange,
+}
+
+/// Apply a batch of changes from other actors. Returns the changesets that
+/// failed on their own and were skipped while the rest of the batch committed.
 #[tracing::instrument(skip(agent, bookie, changes), err)]
 pub async fn process_multiple_changes(
     agent: Agent,
     bookie: Bookie,
     changes: Vec<(ChangeV1, ChangeSource, Instant)>,
     tx_timeout: Duration,
-) -> Result<(), ChangeError> {
+) -> Result<Vec<FailedChange>, ChangeError> {
     let start = Instant::now();
     counter!("corro.agent.changes.processing.started").increment(changes.len() as u64);
     debug!(self_actor_id = %agent.actor_id(), "processing multiple changes, len: {}", changes.iter().map(|(change, _, _)| cmp::max(change.len(), 1)).sum::<usize>());
@@ -1209,14 +1219,14 @@ pub async fn process_multiple_changes(
     }
 
     if unknown_changes.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
 
     let mut conn = agent.pool().write_normal().await?;
     let bookie = bookie.clone();
     let agent_for_block = agent.clone();
 
-    let changesets = block_in_place(move || {
+    let (changesets, failed) = block_in_place(move || {
         let bookie_write = bookie.write_lock_blocking();
         let agent = agent_for_block;
         let start = Instant::now();
@@ -1234,6 +1244,7 @@ pub async fn process_multiple_changes(
 
         let mut processed: BTreeMap<ActorId, Vec<_>> = BTreeMap::new();
         let mut changesets = vec![];
+        let mut failed = vec![];
         let mut booked_writes = BTreeMap::new();
 
         for (actor_id, (booked, _)) in &unknown_changes {
@@ -1326,6 +1337,7 @@ pub async fn process_multiple_changes(
                                     });
                                 } else {
                                     error!("error processing single version: {e}");
+                                    failed.push(FailedChange { actor_id, versions });
                                     continue;
                                 }
                             }
@@ -1460,7 +1472,7 @@ pub async fn process_multiple_changes(
             }
         }
 
-        Ok::<_, ChangeError>(changesets)
+        Ok::<_, ChangeError>((changesets, failed))
     })?;
 
     let mut change_chunk_size = 0;
@@ -1479,7 +1491,7 @@ pub async fn process_multiple_changes(
         .record(start.elapsed());
     histogram!("corro.agent.changes.processing.chunk_size").record(change_chunk_size as f64);
 
-    Ok(())
+    Ok(failed)
 }
 
 #[tracing::instrument(skip(tx), err)]
