@@ -949,7 +949,7 @@ fn diff_member_states(
         to_delete.len()
     );
 
-    let updated_at = time::OffsetDateTime::now_utc();
+    let updated_at = members_updated_at(jiff::Timestamp::now());
 
     let pool = agent.pool().clone();
     Some(tokio::spawn(async move {
@@ -997,7 +997,7 @@ fn diff_member_states(
                             .map(|(member, _)| serde_json::to_string(&member).unwrap())
                     ),
                     unnest_param(to_update.iter().map(|(_, rtt_min)| rtt_min)),
-                    unnest_param(to_update.iter().map(|_| updated_at)),
+                    unnest_param(to_update.iter().map(|_| updated_at.as_str())),
                 ])?;
 
             deleted += tx
@@ -1020,6 +1020,14 @@ fn diff_member_states(
 
         info!("Membership states changed! upserted: {upserted}, deleted {deleted}");
     }))
+}
+
+/// `__corro_members.updated_at` is compared as text when upserting and
+/// deleting members, so keep the encoding rusqlite used for
+/// `time::OffsetDateTime` ("YYYY-MM-DD HH:MM:SS.f+00:00") to stay ordered
+/// against rows written by older versions.
+fn members_updated_at(ts: jiff::Timestamp) -> String {
+    ts.strftime("%Y-%m-%d %H:%M:%S.%f+00:00").to_string()
 }
 
 fn foca_state_is_active(state: &foca::State) -> bool {
@@ -1134,6 +1142,26 @@ mod tests {
     };
     use std::collections::HashSet;
     use uuid::Uuid;
+
+    #[test]
+    fn test_members_updated_at_format() {
+        // expected values are what rusqlite wrote for the same instants as
+        // `time::OffsetDateTime`
+        for (secs, nanos, expected) in [
+            (1_700_000_000, 0, "2023-11-14 22:13:20.0+00:00"),
+            (1_700_000_000, 500_000_000, "2023-11-14 22:13:20.5+00:00"),
+            (
+                1_700_000_000,
+                123_456_789,
+                "2023-11-14 22:13:20.123456789+00:00",
+            ),
+            (1_700_000_000, 1_000, "2023-11-14 22:13:20.000001+00:00"),
+            (946_684_800, 10_000_000, "2000-01-01 00:00:00.01+00:00"),
+        ] {
+            let ts = jiff::Timestamp::new(secs, nanos).unwrap();
+            assert_eq!(members_updated_at(ts), expected);
+        }
+    }
 
     #[test]
     fn test_behaviour_when_queue_is_full() -> eyre::Result<()> {

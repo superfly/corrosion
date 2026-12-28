@@ -45,7 +45,6 @@ sqlite3-restore = { path = "../sqlite3-restore" }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tikv-jemallocator = "0.5"
-time = { workspace = true }
 tokio = { workspace = true }
 tokio-metrics = { workspace = true }
 tokio-serde = { workspace = true }
