@@ -28,12 +28,26 @@ pub struct Transport(Arc<TransportInner>);
 #[derive(Debug)]
 struct TransportInner {
     endpoints: ClientEndpoints,
-    conns: RwLock<HashMap<SocketAddr, Arc<Mutex<Option<Connection>>>>>,
+    conns: RwLock<HashMap<SocketAddr, Arc<Peer>>>,
     rtt_tx: mpsc::Sender<(SocketAddr, Duration)>,
     path_snapshots: StdMutex<HashMap<SocketAddr, PathSnapshot>>,
     /// Last `path.latest_rtt` pushed per peer by [`Transport::sample_rtts`],
     /// used to skip re-pushing a measurement that has not moved.
     rtt_marks: StdMutex<HashMap<SocketAddr, Duration>>,
+}
+
+#[derive(Debug, Default)]
+struct Peer {
+    // Serialize handshakes separately so metrics can still sample a live
+    // connection while another task is using it.
+    connecting: Mutex<()>,
+    connection: parking_lot::RwLock<Option<Connection>>,
+}
+
+impl Peer {
+    fn try_connection(&self) -> Option<Connection> {
+        self.connection.try_read()?.clone()
+    }
 }
 
 #[derive(Debug)]
@@ -337,15 +351,9 @@ impl Transport {
             .expect("rtt marks lock should not be poisoned");
         marks.retain(|addr, _| conns.contains_key(addr));
 
-        for (addr, conn_lock) in conns {
-            // connect() holds this across the handshake, and a peer that is
-            // reconnecting has an RTT belonging to a connection already on its
-            // way out. Skip it rather than stall the sweep.
+        for (addr, peer) in conns {
             let rtt = {
-                let Ok(lock) = conn_lock.try_lock() else {
-                    continue;
-                };
-                let Some(conn) = lock.as_ref() else {
+                let Some(conn) = peer.try_connection() else {
                     continue;
                 };
 
@@ -386,11 +394,11 @@ impl Transport {
     }
 
     // this shouldn't block for long...
-    async fn get_lock(&self, addr: SocketAddr) -> Arc<Mutex<Option<Connection>>> {
+    async fn get_peer(&self, addr: SocketAddr) -> Arc<Peer> {
         {
             let r = self.0.conns.read().await;
-            if let Some(lock) = r.get(&addr) {
-                return lock.clone();
+            if let Some(peer) = r.get(&addr) {
+                return peer.clone();
             }
         }
 
@@ -404,44 +412,41 @@ impl Transport {
         addr: SocketAddr,
         traffic: TrafficClass,
     ) -> Result<Connection, TransportError> {
-        let conn_lock = self.get_lock(addr).await;
-
-        let mut lock = conn_lock.lock().await;
-
-        if let Some(conn) = lock.as_ref() {
-            if test_conn(conn) {
-                return Ok(conn.clone());
-            }
+        let peer = self.get_peer(addr).await;
+        let cached = peer.connection.read().clone();
+        if let Some(conn) = cached.filter(|conn| conn.close_reason().is_none()) {
+            return Ok(conn);
         }
 
-        // clear it, if there was one it didn't pass the test.
-        *lock = None;
+        // Another sender may have connected while we waited.
+        let _connecting = peer.connecting.lock().await;
+        let cached = peer.connection.read().clone();
+        if let Some(conn) = cached.filter(test_conn) {
+            return Ok(conn);
+        }
 
+        let stale = peer.connection.write().take();
+        drop(stale);
         let conn = self
             .measured_connect(addr, addr.ip().to_string(), traffic)
             .await?;
-        *lock = Some(conn.clone());
+        *peer.connection.write() = Some(conn.clone());
         Ok(conn)
     }
 
     pub fn emit_metrics(&self) {
-        let conns = {
-            let read = self.0.conns.blocking_read();
-            read.iter()
-                .filter_map(|(addr, conn)| {
-                    conn.blocking_lock()
-                        .as_ref()
-                        .map(|conn| (*addr, conn.stats()))
-                })
-                .collect::<Vec<_>>()
-        };
-
-        gauge!("corro.transport.connections").set(conns.len() as f64);
-
+        // Snapshot handles only. Never hold the map lock while inspecting a peer.
+        let peers = self.0.conns.blocking_read().clone();
+        let mut active = Vec::new();
         // make aggregate stats for all connections... so as to not overload a metrics server
-        let stats = conns
-            .iter()
+        let stats = peers
+            .into_iter()
+            .filter_map(|(addr, peer)| {
+                let conn = peer.try_connection()?;
+                Some((addr, conn.stats()))
+            })
             .fold(ConnectionStats::default(), |mut acc, (addr, stats)| {
+                active.push(addr);
                 let current = PathSnapshot {
                     cwnd: stats.path.cwnd,
                     congestion_events: stats.path.congestion_events,
@@ -452,7 +457,7 @@ impl Transport {
                     .path_snapshots
                     .lock()
                     .expect("path snapshots lock should not be poisoned");
-                if let Some(previous) = snapshots.get(addr).copied() {
+                if let Some(previous) = snapshots.insert(addr, current) {
                     let cwnd_delta = current.cwnd.saturating_sub(previous.cwnd);
                     let congestion_events_delta = current
                         .congestion_events
@@ -474,7 +479,6 @@ impl Transport {
                         );
                     }
                 }
-                snapshots.insert(*addr, current);
 
                 acc.path.lost_packets += stats.path.lost_packets;
                 acc.path.lost_bytes += stats.path.lost_bytes;
@@ -544,8 +548,9 @@ impl Transport {
                 .path_snapshots
                 .lock()
                 .expect("path snapshots lock should not be poisoned");
-            snapshots.retain(|addr, _| conns.iter().any(|(active_addr, _)| active_addr == addr));
+            snapshots.retain(|addr, _| active.contains(addr));
         }
+        gauge!("corro.transport.connections").set(active.len() as f64);
         gauge!("corro.transport.path.lost_packets").set(stats.path.lost_packets as f64);
         gauge!("corro.transport.path.lost_bytes").set(stats.path.lost_bytes as f64);
         gauge!("corro.transport.path.sent_packets").set(stats.path.sent_packets as f64);
@@ -707,5 +712,121 @@ fn test_conn(conn: &Connection) -> bool {
             warn!("cached connection was closed abnormally, reconnecting: {e}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corro_tests::test_config;
+
+    async fn transport_and_server() -> eyre::Result<(Transport, Endpoint)> {
+        let (_tmpdir, conf) = test_config(|c| c.build())?;
+        let (tx, _rx) = mpsc::channel(1);
+        let transport = Transport::new(&conf.gossip, tx).await?;
+        let server = Endpoint::server(quinn_plaintext::server_config(), "127.0.0.1:0".parse()?)?;
+        Ok((transport, server))
+    }
+
+    #[tokio::test]
+    async fn emit_metrics_samples_readers_and_prunes_skipped_peers() -> eyre::Result<()> {
+        let (transport, server) = transport_and_server().await?;
+        let addr = server.local_addr()?;
+        let (sent, _conn) = tokio::join!(
+            transport.send_datagram(addr, Bytes::from_static(b"ping")),
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+        sent?;
+        let peer = transport.get_peer(addr).await;
+        tokio::task::spawn_blocking(move || {
+            let snapshots = &transport.0.path_snapshots;
+            let sampled = || snapshots.lock().unwrap().contains_key(&addr);
+            {
+                let _reader = peer.connection.read();
+                transport.emit_metrics();
+                assert!(sampled());
+            }
+            {
+                let _writer = peer.connection.write();
+                transport.emit_metrics();
+                assert!(!sampled());
+            }
+            transport.emit_metrics();
+            assert!(sampled());
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_sends_share_one_handshake() -> eyre::Result<()> {
+        let (transport, server) = transport_and_server().await?;
+        let addr = server.local_addr()?;
+        let endpoints = transport.endpoints_for(addr)?;
+        let handshakes = || {
+            endpoints
+                .iter()
+                .map(|ep| ep.stats().outgoing_handshakes)
+                .sum::<u64>()
+        };
+
+        // Both senders must see a cold cache before the server accepts.
+        let first = transport.send_datagram(addr, Bytes::from_static(b"first"));
+        let second = transport.send_datagram(addr, Bytes::from_static(b"second"));
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(handshakes(), 1);
+
+        let (sent, conn) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(first, async {
+                server.accept().await.unwrap().await.unwrap()
+            })
+        })
+        .await?;
+        sent?;
+        let sent = tokio::time::timeout(Duration::from_secs(1), second).await;
+        assert_eq!(handshakes(), 1);
+        sent??;
+
+        let mut received = tokio::time::timeout(Duration::from_secs(1), async {
+            [
+                conn.read_datagram().await.unwrap(),
+                conn.read_datagram().await.unwrap(),
+            ]
+        })
+        .await?;
+        received.sort();
+        assert_eq!(
+            received,
+            [Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn emit_metrics_skips_pending_handshake() -> eyre::Result<()> {
+        let (transport, server) = transport_and_server().await?;
+        let addr = server.local_addr()?;
+        let (sent, _conn) = tokio::join!(
+            transport.send_datagram(addr, Bytes::from_static(b"ping")),
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+
+        sent?;
+
+        // Keep a handshake pending against a socket that never responds.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let send = transport.send_datagram(silent.local_addr()?, Bytes::from_static(b"ping"));
+        tokio::pin!(send);
+        assert!(futures::poll!(send).is_pending());
+
+        let metrics = transport.clone();
+        let sweep = tokio::task::spawn_blocking(move || metrics.emit_metrics());
+        tokio::time::timeout(Duration::from_millis(500), sweep).await??;
+        let snapshots = transport.0.path_snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert!(snapshots.contains_key(&addr));
+        Ok(())
     }
 }
