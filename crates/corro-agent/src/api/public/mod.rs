@@ -26,11 +26,13 @@ use corro_types::{
     persistent_gauge,
     sqlite::SqlitePoolError,
 };
+use fallible_iterator::FallibleIterator;
 use hyper::StatusCode;
 use metrics::{counter, histogram};
 use rusqlite::{params_from_iter, ToSql, Transaction};
 use serde::Deserialize;
 use spawn::spawn_counted;
+use sqlite3_parser::ast::{Cmd, Stmt};
 use sqlite_pool::{Committable, InterruptibleTransaction, SqliteConn};
 
 use tokio::{
@@ -170,6 +172,24 @@ fn is_client_sqlite_error(err: &rusqlite::Error) -> bool {
     }
 }
 
+/// BEGIN, COMMIT/END and a plain ROLLBACK end the transaction the statements
+/// run in, so what they wrote would be committed without being booked or
+/// broadcast.
+fn ends_transaction(sql: &str) -> bool {
+    let mut parser = sqlite3_parser::lexer::sql::Parser::new(sql.as_bytes());
+    matches!(
+        parser.next(),
+        Ok(Some(Cmd::Stmt(
+            Stmt::Begin(..)
+                | Stmt::Commit(..)
+                | Stmt::Rollback {
+                    savepoint_name: None,
+                    ..
+                }
+        )))
+    )
+}
+
 #[tracing::instrument(skip_all, err)]
 fn execute_statement<T>(
     tx: &InterruptibleTransaction<T>,
@@ -180,7 +200,7 @@ where
 {
     let mut prepped = tx.prepare(stmt.query())?;
 
-    match stmt {
+    let rows_affected = match stmt {
         Statement::Simple(_)
         | Statement::Verbose {
             params: None,
@@ -203,7 +223,19 @@ where
                 .collect::<Vec<(&str, &dyn ToSql)>>()
                 .as_slice(),
         ),
+    }?;
+
+    // A statement that api_v1_transactions didn't recognize can still end the
+    // transaction. What it committed can't be undone here, but stop before
+    // the remaining statements run outside of it.
+    if tx.is_autocommit() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+            Some("statement ended the transaction".into()),
+        ));
     }
+
+    Ok(rows_affected)
 }
 
 #[tracing::instrument(skip_all)]
@@ -220,6 +252,26 @@ pub async fn api_v1_transactions(
             axum::Json(ExecResponse {
                 results: vec![ExecResult::Error {
                     error: "at least 1 statement is required".into(),
+                }],
+                time: 0.0,
+                version: None,
+                actor_id: Some(actor_id),
+            }),
+        );
+    }
+
+    if let Some(stmt) = statements
+        .iter()
+        .find(|stmt| ends_transaction(stmt.query()))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(ExecResponse {
+                results: vec![ExecResult::Error {
+                    error: format!(
+                        "statements already run in one transaction, remove: {}",
+                        stmt.query()
+                    ),
                 }],
                 time: 0.0,
                 version: None,
@@ -832,6 +884,121 @@ mod tests {
             }
             other => panic!("expected sql input error, got {other:?}"),
         }
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_api_db_execute_rejects_transaction_statements() -> eyre::Result<()> {
+        _ = tracing_subscriber::fmt::try_init();
+
+        let (tripwire, _tripwire_worker, _tripwire_tx) = Tripwire::new_simple();
+
+        let dir = tempfile::tempdir()?;
+
+        let (agent, _agent_options) = setup(
+            Config::builder()
+                .db_path(dir.path().join("corrosion.db").display().to_string())
+                .gossip_addr("127.0.0.1:0".parse()?)
+                .api_addr("127.0.0.1:0".parse()?)
+                .build()?,
+            tripwire,
+        )
+        .await?;
+
+        execute_schema(&agent, vec![corro_tests::TEST_SCHEMA.to_owned()]).await?;
+
+        let exec = |statements: &[&str]| {
+            api_v1_transactions(
+                Extension(agent.clone()),
+                axum::extract::Query(TimeoutParams { timeout: None }),
+                axum::Json(
+                    statements
+                        .iter()
+                        .map(|s| Statement::Simple(s.to_string()))
+                        .collect(),
+                ),
+            )
+        };
+
+        let insert = "INSERT INTO tests (id, text) VALUES (1, 'one')";
+        for statements in [
+            vec![insert, "COMMIT", "BEGIN"],
+            vec![insert, "END"],
+            vec![insert, "/* done */ commit"],
+            vec![insert, "ROLLBACK", insert],
+            vec!["BEGIN", insert],
+        ] {
+            let (status_code, body) = exec(&statements).await;
+            assert_eq!(
+                status_code,
+                StatusCode::BAD_REQUEST,
+                "{statements:?}: {:?}",
+                body.0.results
+            );
+        }
+
+        // nothing was committed without being booked
+        let count: i64 =
+            agent
+                .pool()
+                .read()
+                .await?
+                .query_row("SELECT COUNT(*) FROM tests", [], |row| row.get(0))?;
+        assert_eq!(count, 0);
+        assert_eq!(agent.booked().read().last(), None);
+
+        // savepoints don't end the transaction, and COMMIT in a value is fine
+        let (status_code, body) = exec(&[
+            "SAVEPOINT sp",
+            insert,
+            "ROLLBACK TO sp",
+            "RELEASE sp",
+            "INSERT INTO tests (id, text) VALUES (2, 'COMMIT')",
+        ])
+        .await;
+        assert_eq!(status_code, StatusCode::OK, "{:?}", body.0.results);
+        assert_eq!(body.0.version, Some(1));
+
+        let rows: Vec<(i64, String)> = agent
+            .pool()
+            .read()
+            .await?
+            .prepare("SELECT id, text FROM tests")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(rows, vec![(2, "COMMIT".to_string())]);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_execute_statement_stops_when_transaction_ends() -> eyre::Result<()> {
+        _ = tracing_subscriber::fmt::try_init();
+
+        let (tripwire, _tripwire_worker, _tripwire_tx) = Tripwire::new_simple();
+
+        let dir = tempfile::tempdir()?;
+
+        let (agent, _agent_options) = setup(
+            Config::builder()
+                .db_path(dir.path().join("corrosion.db").display().to_string())
+                .gossip_addr("127.0.0.1:0".parse()?)
+                .api_addr("127.0.0.1:0".parse()?)
+                .build()?,
+            tripwire,
+        )
+        .await?;
+
+        let mut conn = agent.pool().write_priority().await?;
+        let tx = InterruptibleTransaction::new(conn.immediate_transaction()?, None, "test");
+
+        // a statement that slips past api_v1_transactions' check
+        let res = execute_statement(&tx, &Statement::Simple("COMMIT".into()));
+        assert!(
+            matches!(&res, Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ApiMisuse),
+            "{res:?}"
+        );
 
         Ok(())
     }
