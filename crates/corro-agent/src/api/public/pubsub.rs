@@ -2686,4 +2686,79 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_sub_quoted_or_cased_column_sees_changes() -> eyre::Result<()> {
+        _ = tracing_subscriber::fmt::try_init();
+        let test = PubSubTest::with_n_agents(1).await?;
+        let agent = &test.agents[0];
+
+        agent
+            .insert_test_data([vec![SqliteValue::Integer(1), "a".into()]])
+            .await?;
+
+        // (query, does it select the text column)
+        let queries = [
+            (r#"SELECT id, text FROM tests"#, true),
+            (r#"SELECT id, "text" FROM tests"#, true),
+            (r#"SELECT id, "Text" FROM tests"#, true),
+            (r#"SELECT id, `text` FROM tests"#, true),
+            (r#"SELECT id, [text] FROM tests"#, true),
+            (r#"SELECT id, TEXT FROM tests"#, true),
+            (r#"SELECT t.id, t.TEXT FROM tests t"#, true),
+            (r#"SELECT t.id, t."text" FROM tests t"#, true),
+            (r#"SELECT t.id, t.[text] FROM tests t"#, true),
+            (r#"SELECT id FROM tests WHERE "text" <> ''"#, false),
+        ];
+
+        let mut missed = vec![];
+        for (i, (sql, selects_text)) in queries.into_iter().enumerate() {
+            let mut s = match agent
+                .subscribe_to_test_table(SubParams::default(), Either::Left(sql.into()))
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    missed.push(format!("{sql}: could not subscribe: {e}"));
+                    continue;
+                }
+            };
+            loop {
+                if let QueryEvent::EndOfQuery { .. } = s.iter.recv().await.unwrap()? {
+                    break;
+                }
+            }
+
+            let id = 100 + i as i64;
+            agent
+                .insert_test_data([vec![SqliteValue::Integer(id), "new".into()]])
+                .await?;
+            let expected = if selects_text {
+                vec![Integer(id), "new".into()]
+            } else {
+                vec![Integer(id)]
+            };
+            match timeout(Duration::from_secs(2), s.iter.recv::<QueryEvent>()).await {
+                Ok(Some(Ok(QueryEvent::Change(ChangeType::Insert, _, cells, _))))
+                    if cells == expected => {}
+                other => missed.push(format!("{sql}: insert of id {id}: {other:?}")),
+            }
+
+            if !selects_text {
+                continue;
+            }
+            let val = format!("v{i}");
+            agent
+                .update_test_data([vec![SqliteValue::Integer(1), val.clone().into()]])
+                .await?;
+            match timeout(Duration::from_secs(2), s.iter.recv::<QueryEvent>()).await {
+                Ok(Some(Ok(QueryEvent::Change(ChangeType::Update, _, cells, _))))
+                    if cells == vec![Integer(1), val.clone().into()] => {}
+                other => missed.push(format!("{sql}: update of id 1: {other:?}")),
+            }
+        }
+
+        assert!(missed.is_empty(), "missed events:\n{}", missed.join("\n"));
+        Ok(())
+    }
 }
