@@ -1299,6 +1299,12 @@ pub async fn process_multiple_changes(
                     let (known, changeset) = {
                         match process_single_version(&agent, &mut tx, change) {
                             Ok(res) => {
+                                if let Err(e) = crate::agent::gc_store::sync_merkle_after_tx(
+                                    &tx,
+                                    &agent.schema().read(),
+                                ) {
+                                    warn!("failed to sync post-GC Merkle buckets on remote changeset: {e}");
+                                }
                                 count += 1;
                                 res
                             }

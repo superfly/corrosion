@@ -234,6 +234,12 @@ async fn run(
         error!("could not spawn reaper: {e}");
     }
 
+    if let Err(e) =
+        crate::agent::gc_worker::spawn_active_gc(&agent, transport.clone(), tripwire.clone())
+    {
+        error!("could not spawn active GC worker: {e}");
+    }
+
     info!("Starting peer API on udp/{gossip_addr} (QUIC)");
 
     //// Start an incoming (corrosion) connection handler.  This
