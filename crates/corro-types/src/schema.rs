@@ -110,6 +110,34 @@ pub struct Schema {
 }
 
 impl Schema {
+    pub fn to_table_layouts(&self) -> HashMap<String, crate::sub_compiler::TableLayout> {
+        self.tables
+            .values()
+            .filter(|t| !t.name.starts_with("__corro") && !t.name.contains("crsql"))
+            .map(|t| {
+                let columns: Vec<String> = t.columns.keys().cloned().collect();
+                let pk_indices: Vec<usize> =
+                    t.pk.iter()
+                        .filter_map(|pk_col| columns.iter().position(|c| c == pk_col))
+                        .collect();
+                (
+                    t.name.to_lowercase(),
+                    crate::sub_compiler::TableLayout {
+                        name: std::sync::Arc::from(t.name.as_str()),
+                        columns,
+                        pk_indices,
+                    },
+                )
+            })
+            .collect()
+    }
+    pub fn user_table_names(&self) -> Vec<&str> {
+        self.tables
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !name.starts_with("__corro") && !name.contains("crsql"))
+            .collect()
+    }
     pub fn constrain(&mut self) -> Result<(), ConstrainedSchemaError> {
         self.tables.retain(|name, _table| {
             !(name.contains("crsql") && name.contains("sqlite") && name.starts_with("__corro"))

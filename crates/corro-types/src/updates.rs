@@ -44,6 +44,9 @@ pub trait Handle {
     fn changes_tx(&self) -> mpsc::Sender<MatchCandidates>;
     async fn cleanup(&self);
     fn get_counter(&self, table: &str) -> &HandleMetrics;
+    fn is_session_driven(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -456,6 +459,9 @@ where
 
     assert_sometimes!(true, "Corrosion matches changes for updates");
     for (id, handle) in handles.iter() {
+        if handle.is_session_driven() {
+            continue;
+        }
         trace!(sub_id = %id, %db_version, "attempting to match changes to a subscription");
         let mut candidates = MatchCandidates::new();
         let mut match_count = 0;
@@ -510,7 +516,11 @@ pub fn match_changes_from_db_version<H>(
 where
     H: Handle + Send + 'static,
 {
-    let handles = manager.get_handles();
+    let handles: BTreeMap<_, _> = manager
+        .get_handles()
+        .into_iter()
+        .filter(|(_, h)| !h.is_session_driven())
+        .collect();
     if handles.is_empty() {
         return Ok(());
     }

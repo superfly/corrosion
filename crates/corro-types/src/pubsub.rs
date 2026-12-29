@@ -8,17 +8,16 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
 use camino::{Utf8Path, Utf8PathBuf};
-use compact_str::{format_compact, ToCompactString};
+use compact_str::ToCompactString;
 use corro_api_types::{
     ChangeId, ColumnName, ColumnType, RowId, SqliteValue, SqliteValueRef, TableName,
 };
 use enquote::unquote;
 use fallible_iterator::FallibleIterator;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use metrics::{counter, histogram};
 use parking_lot::{Condvar, Mutex, RwLock};
 use rusqlite::{
-    params_from_iter,
     types::{FromSqlError, ValueRef},
     Connection, OptionalExtension,
 };
@@ -35,9 +34,9 @@ use tokio::{
     sync::{mpsc, oneshot, watch, AcquireError},
     task::block_in_place,
 };
-use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFuture};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tracing::{debug, error, info, trace, warn};
-use tripwire::{Outcome, PreemptibleFutureExt, Tripwire};
+use tripwire::Tripwire;
 use uuid::Uuid;
 
 use crate::{
@@ -55,10 +54,21 @@ pub use corro_api_types::sqlite::ChangeType;
 #[derive(Debug, Default, Clone)]
 pub struct SubsManager(Arc<RwLock<InnerSubsManager>>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct InnerSubsManager {
     handles: BTreeMap<Uuid, MatcherHandle>,
     queries: HashMap<String, Uuid>,
+    delta_tx: Option<tokio::sync::broadcast::Sender<Arc<crate::delta::TxDelta>>>,
+}
+
+impl Default for InnerSubsManager {
+    fn default() -> Self {
+        Self {
+            handles: BTreeMap::new(),
+            queries: HashMap::new(),
+            delta_tx: Some(tokio::sync::broadcast::channel(1024).0),
+        }
+    }
 }
 
 // tools to bootstrap a new subscriber or notifier
@@ -88,6 +98,10 @@ impl Manager<MatcherHandle> for SubsManager {
 }
 
 impl SubsManager {
+    pub fn set_delta_tx(&self, tx: tokio::sync::broadcast::Sender<Arc<crate::delta::TxDelta>>) {
+        self.0.write().delta_tx = Some(tx);
+    }
+
     pub fn get(&self, id: &Uuid) -> Option<MatcherHandle> {
         self.0.read().get(id)
     }
@@ -134,6 +148,34 @@ impl SubsManager {
         let id = Uuid::new_v4();
         let (evt_tx, evt_rx) = mpsc::channel(SUB_EVENT_CHANNEL_CAP);
 
+        if let Some(delta_tx) = inner.delta_tx.clone() {
+            if let Ok(Some(plan)) =
+                crate::sub_compiler::try_compile_single_table(sql, &schema.to_table_layouts())
+            {
+                let rx_deltas = delta_tx.subscribe();
+                let handle = Matcher::create_session_in_memory(
+                    id,
+                    subs_path.to_path_buf(),
+                    schema,
+                    pool.client_dedicated()?,
+                    evt_tx,
+                    sql,
+                    plan,
+                    rx_deltas,
+                    tripwire,
+                )?;
+                inner.handles.insert(id, handle.clone());
+                inner.queries.insert(sql.to_owned(), id);
+                return Ok((handle, Some(MatcherCreated { evt_rx })));
+            }
+        }
+
+        let rx_deltas = inner
+            .delta_tx
+            .as_ref()
+            .map(|tx| tx.subscribe())
+            .unwrap_or_else(|| tokio::sync::broadcast::channel(1).1);
+
         let handle_res = Matcher::create(
             id,
             subs_path.to_path_buf(),
@@ -141,6 +183,7 @@ impl SubsManager {
             pool.client_dedicated()?,
             evt_tx,
             sql,
+            rx_deltas,
             tripwire,
         );
 
@@ -179,12 +222,19 @@ impl SubsManager {
 
         let (evt_tx, evt_rx) = mpsc::channel(SUB_EVENT_CHANNEL_CAP);
 
+        let rx_deltas = inner
+            .delta_tx
+            .as_ref()
+            .map(|tx| tx.subscribe())
+            .unwrap_or_else(|| tokio::sync::broadcast::channel(1).1);
+
         let handle = Matcher::restore(
             id,
             subs_path.to_path_buf(),
             schema,
             pool.client_dedicated()?,
             evt_tx,
+            rx_deltas,
             tripwire,
         )?;
 
@@ -265,6 +315,7 @@ pub struct MatcherHandle {
 #[derive(Debug)]
 struct InnerMatcherHandle {
     id: Uuid,
+    is_session_driven: bool,
     sql: String,
     hash: String,
     pool: sqlite_pool::RusqlitePool,
@@ -385,6 +436,10 @@ impl Handle for MatcherHandle {
             );
             true
         }
+    }
+
+    fn is_session_driven(&self) -> bool {
+        self.inner.is_session_driven
     }
 
     fn get_counter(&self, table: &str) -> &HandleMetrics {
@@ -614,7 +669,8 @@ pub struct Matcher {
     cancel: CancellationToken,
     state: StateLock,
     last_change_tx: watch::Sender<ChangeId>,
-    changes_rx: mpsc::Receiver<MatchCandidates>,
+    rx_deltas: tokio::sync::broadcast::Receiver<Arc<crate::delta::TxDelta>>,
+    mat_specs: HashMap<String, crate::sub_materialized::MaterializedTableSpec>,
     purge_rx: mpsc::Receiver<oneshot::Sender<rusqlite::Result<usize>>>,
     processing_stats: Arc<Mutex<ProcessingStats>>,
 }
@@ -638,7 +694,348 @@ pub const QUERY_TABLE_NAME: &str = "query";
 
 pub const SUB_DB_PATH: &str = "sub.sqlite";
 
+#[inline]
+fn rusqlite_val_to_sqlite_val(v: &rusqlite::types::Value) -> SqliteValue {
+    match v {
+        rusqlite::types::Value::Null => SqliteValue::Null,
+        rusqlite::types::Value::Integer(i) => SqliteValue::Integer(*i),
+        rusqlite::types::Value::Real(f) => SqliteValue::Real(corro_api_types::Real(*f)),
+        rusqlite::types::Value::Text(t) => SqliteValue::Text(t.clone().into()),
+        rusqlite::types::Value::Blob(b) => SqliteValue::Blob(b.clone().into()),
+    }
+}
+
 impl Matcher {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_in_memory(
+        id: Uuid,
+        subs_path: Utf8PathBuf,
+        schema: &Schema,
+        state_conn: CrConn,
+        evt_tx: mpsc::Sender<QueryEvent>,
+        sql: &str,
+        plan: crate::sub_compiler::CompiledSubPlan,
+        mut rx_deltas: tokio::sync::broadcast::Receiver<Arc<crate::delta::TxDelta>>,
+        tripwire: Tripwire,
+    ) -> Result<MatcherHandle, MatcherError> {
+        use crate::sub_matcher::{PrimaryKey, SubEvent};
+        use rusqlite::OpenFlags;
+
+        let sub_path = Self::sub_path(subs_path.as_path(), id);
+        let sql_hash = hex::encode(seahash::hash(sql.as_bytes()).to_be_bytes());
+        let mem_uri = format!(
+            "file:corro_mem_sub_{}?mode=memory&cache=shared",
+            id.simple()
+        );
+
+        info!(%sql_hash, sub_id = %id, table = %plan.table, "Initializing in-memory session-delta subscription (zero disk SQLite)");
+
+        let layout = schema
+            .to_table_layouts()
+            .get(&plan.table.to_lowercase())
+            .cloned()
+            .ok_or(MatcherError::UnsupportedStatement)?;
+
+        let col_names: Vec<ColumnName> = plan
+            .projected_indices
+            .iter()
+            .map(|&idx| ColumnName(layout.columns[idx].as_str().into()))
+            .collect();
+
+        let mut parser = Parser::new(sql.as_bytes());
+        let parsed = match parser.next()?.ok_or(MatcherError::StatementRequired)? {
+            Cmd::Stmt(Stmt::Select(ref select)) => extract_select_columns(select, schema)?,
+            _ => return Err(MatcherError::UnsupportedStatement),
+        };
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+        let mut mem_conn = Connection::open_with_flags(&mem_uri, flags)?;
+        let query_cols: Vec<String> = (0..col_names.len()).map(|i| format!("col_{i}")).collect();
+        let cols_ddl = if query_cols.is_empty() {
+            "__corro_dummy INTEGER".to_string()
+        } else {
+            query_cols.join(", ")
+        };
+
+        mem_conn.execute_batch(&format!(
+            r#"
+            CREATE TABLE query (__corro_rowid INTEGER PRIMARY KEY, {cols_ddl});
+            CREATE TABLE changes (
+                {CHANGE_ID_COL} INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                __corro_rowid INTEGER NOT NULL,
+                {CHANGE_TYPE_COL} INTEGER NOT NULL,
+                {cols_ddl}
+            );
+            "#
+        ))?;
+
+        let mut pool_cfg = sqlite_pool::Config::new(std::path::PathBuf::from(&mem_uri)).max_size(4);
+        pool_cfg.open_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let pool = pool_cfg
+            .create_pool()
+            .expect("could not build in-memory sub pool");
+
+        let cancel = CancellationToken::new();
+        let state = Arc::new((Mutex::new(MatcherState::Running), Condvar::new()));
+        let (last_change_tx, last_change_rx) = watch::channel(ChangeId(0));
+        let (changes_tx, _changes_rx) = mpsc::channel(1);
+        let (purge_tx, mut purge_rx) = mpsc::channel(10);
+
+        let mut counter_map = HashMap::new();
+        for table in parsed.table_columns.keys() {
+            counter_map.insert(
+                table.clone(),
+                HandleMetrics {
+                    matched_count: counter!("corro.subs.changes.matched.count", "sql_hash" => sql_hash.clone(), "table" => table.to_string()),
+                },
+            );
+        }
+
+        let handle = MatcherHandle {
+            inner: Arc::new(InnerMatcherHandle {
+                id,
+                is_session_driven: true,
+                sql: sql.to_owned(),
+                hash: sql_hash,
+                pool,
+                parsed,
+                col_names: col_names.clone(),
+                cancel: cancel.clone(),
+                last_change_rx,
+                changes_tx,
+                purge_tx,
+                cached_statements: HashMap::new(),
+                subs_path: sub_path.to_string(),
+                metrics: counter_map,
+                processing_stats: Arc::new(Mutex::new(ProcessingStats {
+                    ema_ms_per_sec: 0.0,
+                    last_process_time: None,
+                })),
+            }),
+            state,
+        };
+
+        spawn_counted(async move {
+            let start = Instant::now();
+            let table_ident = plan.table.as_ref();
+            let scan_sql = format!("SELECT * FROM [{table_ident}]");
+            let col_count = layout.columns.len();
+
+            let initial_rows_res = block_in_place(|| {
+                let mut prepped = state_conn.prepare(&scan_sql)?;
+                let mut rows = prepped.query([])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let mut vals = Vec::with_capacity(col_count);
+                    for i in 0..col_count {
+                        vals.push(row.get::<_, rusqlite::types::Value>(i)?);
+                    }
+                    out.push(vals);
+                }
+                Ok::<_, rusqlite::Error>(out)
+            });
+            drop(state_conn);
+
+            let initial_rows = match initial_rows_res {
+                Ok(r) => r,
+                Err(e) => {
+                    error!(sub_id = %id, "in-memory sub initial snapshot failed: {e}");
+                    let _ = evt_tx.send(QueryEvent::Error(e.to_compact_string())).await;
+                    return;
+                }
+            };
+
+            let pk_indices = plan.pk_indices.clone();
+            let projected_indices = plan.projected_indices.clone();
+            let predicate = plan.predicate.clone();
+
+            let mut initial_matched: Vec<(PrimaryKey, Vec<SqliteValue>)> = Vec::new();
+            for row in &initial_rows {
+                if predicate.eval(row) {
+                    let pk: PrimaryKey = pk_indices
+                        .iter()
+                        .map(|&idx| crate::sub_matcher::KeyValue::from(&row[idx]))
+                        .collect();
+                    let projected: Vec<SqliteValue> = projected_indices
+                        .iter()
+                        .map(|&idx| rusqlite_val_to_sqlite_val(&row[idx]))
+                        .collect();
+                    initial_matched.push((pk, projected));
+                }
+            }
+
+            let mut matcher = plan.into_matcher(initial_rows);
+            let mut rowid_map: HashMap<PrimaryKey, u64> =
+                HashMap::with_capacity(initial_matched.len());
+            let mut next_rowid: u64 = 1;
+
+            let insert_query_sql = format!(
+                "INSERT INTO query (__corro_rowid, {}) VALUES (?, {})",
+                query_cols.join(", "),
+                vec!["?"; query_cols.len()].join(", ")
+            );
+            let insert_change_sql = format!(
+                "INSERT INTO changes (__corro_rowid, {CHANGE_TYPE_COL}, {}) VALUES (?, ?, {}) RETURNING {CHANGE_ID_COL}",
+                query_cols.join(", "),
+vec!["?"; query_cols.len()].join(", ")
+);
+            block_in_place(|| {
+                if let Ok(mut stmt) = mem_conn.prepare(&insert_query_sql) {
+                    for (pk, cells) in &initial_matched {
+                        let rid = next_rowid;
+                        next_rowid += 1;
+                        rowid_map.insert(pk.clone(), rid);
+                        let _ = stmt.raw_bind_parameter(1, rid as i64);
+                        for (i, cell) in cells.iter().enumerate() {
+                            let _ = stmt.raw_bind_parameter(i + 2, cell);
+                        }
+                        let mut r = stmt.raw_query();
+                        let _ = r.next();
+                    }
+                }
+            });
+            if evt_tx.send(QueryEvent::Columns(col_names)).await.is_err() {
+                return;
+            }
+            for (pk, cells) in initial_matched {
+                if let Some(&rid) = rowid_map.get(&pk) {
+                    if evt_tx
+                        .send(QueryEvent::Row(RowId(rid), cells))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            let elapsed = start.elapsed();
+            if evt_tx
+                .send(QueryEvent::EndOfQuery {
+                    time: elapsed.as_secs_f64(),
+                    change_id: Some(ChangeId(0)),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tripwire.clone() => break,
+                Some(resp_tx) = purge_rx.recv() => {
+                let res = block_in_place(|| Self::purge_old_changes(&mut mem_conn));
+                let _ = resp_tx.send(res);
+                }
+                res = rx_deltas.recv() => {
+                match res {
+                Ok(first_delta) => {
+                tokio::select! { biased; _ = cancel.cancelled() => return, _ = tokio::time::sleep(Duration::from_millis(5)) => {} }
+                let mut combined = (*first_delta).clone();
+                while let Ok(next_delta) = rx_deltas.try_recv() {
+                    combined.tx_seq = next_delta.tx_seq;
+                    combined.changes.extend(next_delta.changes.iter().cloned());
+                }
+                let events = matcher.apply_tx_delta(&combined);
+                for ev in events {
+                let (change_type, rowid, projected) = match ev {
+                SubEvent::New { pk, projected } => {
+                let rid = *rowid_map.entry(pk).or_insert_with(|| {
+                let r = next_rowid;
+                next_rowid += 1;
+                r
+                });
+                (ChangeType::Insert, rid, projected)
+                }
+                SubEvent::Update { pk, projected } => {
+                let rid = *rowid_map.entry(pk).or_insert_with(|| {
+                let r = next_rowid;
+                next_rowid += 1;
+                r
+                });
+                (ChangeType::Update, rid, projected)
+                }
+                SubEvent::Remove { pk, projected } => {
+                let rid = rowid_map.remove(&pk).unwrap_or_else(|| {
+                let r = next_rowid;
+                next_rowid += 1;
+                r
+                });
+                (ChangeType::Delete, rid, projected)
+                }
+                };
+                let cells: Vec<SqliteValue> = projected
+                .iter()
+                .map(rusqlite_val_to_sqlite_val)
+                .collect();
+                let cid_opt: Option<ChangeId> = block_in_place(|| {
+                match change_type {
+                ChangeType::Insert | ChangeType::Update => {
+                let _ = mem_conn.execute(
+                "DELETE FROM query WHERE __corro_rowid = ?",
+                [rowid as i64],
+                );
+                if let Ok(mut stmt) = mem_conn.prepare_cached(&insert_query_sql) {
+                let _ = stmt.raw_bind_parameter(1, rowid as i64);
+                for (i, cell) in cells.iter().enumerate() {
+                let _ = stmt.raw_bind_parameter(i + 2, cell);
+                }
+                let mut r = stmt.raw_query();
+                let _ = r.next();
+                }
+                }
+                ChangeType::Delete => {
+                let _ = mem_conn.execute(
+                "DELETE FROM query WHERE __corro_rowid = ?",
+                [rowid as i64],
+                );
+                }
+                }
+                let mut cstmt = mem_conn.prepare_cached(&insert_change_sql).ok()?;
+                cstmt.raw_bind_parameter(1, rowid as i64).ok()?;
+                cstmt.raw_bind_parameter(2, change_type).ok()?;
+                for (i, cell) in cells.iter().enumerate() {
+                cstmt.raw_bind_parameter(i + 3, cell).ok()?;
+                }
+                let mut crows = cstmt.raw_query();
+                crows.next().ok()?.and_then(|r| r.get::<_, ChangeId>(0).ok())
+                });
+                if let Some(change_id) = cid_opt {
+                let _ = last_change_tx.send(change_id);
+                if evt_tx
+                .send(QueryEvent::Change(
+                change_type,
+                RowId(rowid),
+                cells,
+                change_id,
+                ))
+                .await
+                .is_err()
+                {
+                return;
+                }
+                }
+                }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                warn!(sub_id = %id, "in-memory session subscription lagged by {skipped} tx deltas");
+                break;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+                }
+                }
+            }
+            drop(mem_conn);
+        });
+        Ok(handle)
+    }
     fn new(
         id: Uuid,
         subs_path: &Utf8PathBuf,
@@ -646,6 +1043,7 @@ impl Matcher {
         state_conn: &Connection,
         evt_tx: mpsc::Sender<QueryEvent>,
         sql: &str,
+        rx_deltas: tokio::sync::broadcast::Receiver<Arc<crate::delta::TxDelta>>,
     ) -> Result<(Matcher, MatcherHandle), MatcherError> {
         let sub_path = Self::sub_path(subs_path.as_path(), id);
         let sql_hash = hex::encode(seahash::hash(sql.as_bytes()).to_be_bytes());
@@ -692,6 +1090,43 @@ impl Matcher {
 
         if parsed.table_columns.is_empty() {
             return Err(MatcherError::TableRequired);
+        }
+
+        let schema_table_names: std::collections::HashSet<String> =
+            schema.tables.keys().cloned().collect();
+        crate::sub_materialized::rewrite_stmt_tables_to_materialized(
+            &mut stmt,
+            &schema_table_names,
+        );
+
+        let has_extra_clauses = match &stmt {
+            Stmt::Select(select) => match &select.body.select {
+                OneSelect::Select { group_by, .. } => {
+                    group_by.is_some()
+                        || select.order_by.is_some()
+                        || !select.body.compounds.as_ref().is_none_or(Vec::is_empty)
+                }
+                _ => true,
+            },
+            _ => true,
+        };
+        let all_layouts = schema.to_table_layouts();
+        let mut mat_specs = HashMap::with_capacity(parsed.table_columns.len());
+        for (tbl_name, ref_cols) in &parsed.table_columns {
+            let tbl = schema
+                .tables
+                .get(tbl_name)
+                .ok_or_else(|| MatcherError::TableNotFound(tbl_name.clone()))?;
+            let layout = all_layouts
+                .get(&tbl_name.to_lowercase())
+                .ok_or_else(|| MatcherError::TableNotFound(tbl_name.clone()))?;
+            let spec = crate::sub_materialized::MaterializedTableSpec::from_table(
+                tbl,
+                layout,
+                Some(ref_cols),
+                has_extra_clauses,
+            );
+            mat_specs.insert(tbl_name.clone(), spec);
         }
 
         let mut statements = HashMap::new();
@@ -841,8 +1276,7 @@ impl Matcher {
 
         let (last_change_tx, last_change_rx) = watch::channel(ChangeId(0));
 
-        // big channel to not miss anything
-        let (changes_tx, changes_rx) = mpsc::channel(20480);
+        let (changes_tx, _changes_rx) = mpsc::channel(1);
 
         // channel for triggering purges
         let (purge_tx, purge_rx) = mpsc::channel(10);
@@ -858,6 +1292,7 @@ impl Matcher {
         let handle = MatcherHandle {
             inner: Arc::new(InnerMatcherHandle {
                 id,
+                is_session_driven: true,
                 sql: sql.to_owned(),
                 hash: sql_hash.clone(),
                 pool: sqlite_pool::Config::new(sub_db_path.into_std_path_buf())
@@ -899,7 +1334,8 @@ impl Matcher {
             cancel,
             state,
             last_change_tx,
-            changes_rx,
+            rx_deltas,
+            mat_specs,
             purge_rx,
             processing_stats,
         };
@@ -947,6 +1383,7 @@ impl Matcher {
         schema: &Schema,
         state_conn: CrConn,
         evt_tx: mpsc::Sender<QueryEvent>,
+        rx_deltas: tokio::sync::broadcast::Receiver<Arc<crate::delta::TxDelta>>,
         tripwire: Tripwire,
     ) -> Result<MatcherHandle, MatcherError> {
         let sql: String = block_in_place(|| {
@@ -972,7 +1409,8 @@ impl Matcher {
             }
         })?;
 
-        let (matcher, handle) = Self::new(id, &subs_path, schema, &state_conn, evt_tx, &sql)?;
+        let (matcher, handle) =
+            Self::new(id, &subs_path, schema, &state_conn, evt_tx, &sql, rx_deltas)?;
 
         spawn_counted(async move {
             if let Err(e) = matcher.run_restore(state_conn, tripwire).await {
@@ -994,9 +1432,11 @@ impl Matcher {
         state_conn: CrConn,
         evt_tx: mpsc::Sender<QueryEvent>,
         sql: &str,
+        rx_deltas: tokio::sync::broadcast::Receiver<Arc<crate::delta::TxDelta>>,
         tripwire: Tripwire,
     ) -> Result<MatcherHandle, MatcherError> {
-        let (mut matcher, handle) = Self::new(id, &subs_path, schema, &state_conn, evt_tx, sql)?;
+        let (mut matcher, handle) =
+            Self::new(id, &subs_path, schema, &state_conn, evt_tx, sql, rx_deltas)?;
 
         let pk_cols = matcher
             .pks
@@ -1111,11 +1551,13 @@ impl Matcher {
 
     async fn run_restore(
         mut self,
-        mut state_conn: CrConn,
+        state_conn: CrConn,
         tripwire: Tripwire,
     ) -> Result<(), MatcherError> {
-        info!(sub_id = %self.id, "Restoring subscription");
+        info!(sub_id = %self.id, "Restoring session-delta materialized subscription");
         block_in_place(|| {
+            let specs: Vec<_> = self.mat_specs.values().cloned().collect();
+            crate::sub_materialized::init_materialized_tables(&mut self.conn, &state_conn, &specs)?;
             self.last_rowid = self
                 .conn
                 .query_row(
@@ -1136,10 +1578,10 @@ impl Matcher {
             Ok::<_, MatcherError>(())
         })?;
 
-        block_in_place(|| self.setup(&mut state_conn))?;
+        drop(state_conn);
         self.set_status("running")?;
 
-        self.cmd_loop(state_conn, tripwire).await;
+        self.cmd_loop(tripwire).await;
         Ok(())
     }
 
@@ -1151,169 +1593,75 @@ impl Matcher {
         Ok(())
     }
 
-    fn setup(&self, state_conn: &mut Connection) -> Result<(), MatcherError> {
-        info!(sub_id = %self.id, "Attaching __corro_sub to state db");
-        if let Err(e) = state_conn.execute_batch(&format!(
-            "ATTACH DATABASE {} AS __corro_sub",
-            enquote::enquote('\'', self.base_path.join(SUB_DB_PATH).as_str()),
-        )) {
-            error!(sub_id = %self.id, "could not ATTACH sub db as __corro_sub on state db: {e}");
-            _ = self.evt_tx.try_send(QueryEvent::Error(format_compact!(
-                "could not ATTACH subscription db: {e}"
-            )));
-            return Err(e.into());
-        }
-
-        info!(sub_id = %self.id, "Attached __corro_sub to state db");
-
-        for (tbl_name, pks) in &self.pks {
-            if let Ok(plan) = dump_query_plan(
-                state_conn,
-                &self
-                    .cached_statements
-                    .get(tbl_name)
-                    .ok_or(MatcherError::StatementRequired)?
-                    .new_query,
-                tbl_name,
-                pks,
-            ) {
-                info!(sub_id = %self.id, sql_hash = %self.hash, "query plan for table '{tbl_name}':\n{plan}");
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn cmd_loop(mut self, mut state_conn: CrConn, mut tripwire: Tripwire) {
-        const PROCESS_CHANGES_THRESHOLD: usize = 1000;
+    async fn cmd_loop(mut self, mut tripwire: Tripwire) {
         const PROCESSING_WARN_THRESHOLD: Duration = Duration::from_secs(5);
-        const PROCESS_BUFFER_DEADLINE: Duration = Duration::from_millis(600);
 
-        info!(sub_id = %self.id, "Starting loop to run the subscription");
+        info!(sub_id = %self.id, "Starting session-delta loop for relational subscription");
         {
             let (lock, cvar) = &*self.state;
             let mut state = lock.lock();
             *state = MatcherState::Running;
             cvar.notify_all();
-            info!(sub_id = %self.id, "Notified condvar that the subscription is 'running'");
         }
-        trace!("set state!");
 
-        let mut buf = MatchCandidates::new();
-        let mut buf_count = 0;
-
-        let mut purge_changes_interval = tokio::time::interval(Duration::from_secs(300));
-
-        // max duration of aggregating candidates
-        let process_changes_deadline = tokio::time::sleep(PROCESS_BUFFER_DEADLINE);
-        tokio::pin!(process_changes_deadline);
+        let mut purge_changes_interval = tokio::time::interval(Duration::from_secs(600));
 
         loop {
             enum Branch {
-                NewCandidates(MatchCandidates),
+                NewDelta(Arc<crate::delta::TxDelta>),
                 PurgeOldChanges(Option<oneshot::Sender<rusqlite::Result<usize>>>),
             }
-
-            // trace!("looping...");
 
             let branch = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => {
-                    info!(sub_id = %self.id, "Acknowledged subscription cancellation, breaking loop.");
-                    if let Err(e) = self.set_status("cancelled") {
-                        error!(sub_id = %self.id, "could not set status during cancellation: {e}");
-                    }
-                    info!(sub_id = %self.id, "attempting to cleanup");
+                    info!(sub_id = %self.id, "canceled cmd_loop, returning");
                     if let Err(e) = Self::cleanup(self.id, self.base_path.clone()) {
                         error!("could not handle cleanup: {e}");
                     }
                     return;
                 }
-                Some(candidates) = self.changes_rx.recv() => {
-                    for (table, pks) in  candidates {
-                        let buffed = buf.entry(table).or_default();
-                        for (pk, cl) in pks {
-                            if buffed.insert(pk, cl).is_none() {
-                                buf_count += 1;
-                            }
+                recv_res = self.rx_deltas.recv() => {
+                    match recv_res {
+                        Ok(delta) => Branch::NewDelta(delta),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(sub_id = %self.id, skipped, "materialized session-delta subscription lagged");
+                            continue;
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-
-                    if buf_count >= PROCESS_CHANGES_THRESHOLD {
-                        buf_count = 0;
-                        Branch::NewCandidates(std::mem::take(&mut buf))
-                    } else {
-                        continue;
-                    }
-                },
-                _ = process_changes_deadline.as_mut() => {
-                    process_changes_deadline
-                        .as_mut()
-                        .reset((Instant::now() + PROCESS_BUFFER_DEADLINE).into());
-                    if buf_count == 0 {
-                        continue;
-                    }
-                    Branch::NewCandidates(std::mem::take(&mut buf))
                 },
                 _ = &mut tripwire => {
                     info!(sub_id = %self.id, "tripped cmd_loop, returning");
-                    // just return!
                     break;
                 }
                 _ = purge_changes_interval.tick() => Branch::PurgeOldChanges(None),
                 Some(response_tx) = self.purge_rx.recv() => Branch::PurgeOldChanges(Some(response_tx)),
-                else => {
-                    return;
-                }
+                else => return,
             };
 
             match branch {
-                Branch::NewCandidates(candidates) => {
+                Branch::NewDelta(delta) => {
+                    let change_count = delta.changes.len();
                     let start = Instant::now();
-                    if let Err(e) = block_in_place(|| {
-                        self.handle_candidates(&mut state_conn, candidates, false)
-                    }) {
+                    if let Err(e) = block_in_place(|| self.handle_tx_delta(&delta, false)) {
                         if !matches!(e, MatcherError::EventReceiverClosed) {
-                            error!(sub_id = %self.id, "could not handle change: {e}");
+                            error!(sub_id = %self.id, "could not handle delta: {e}");
                         }
-                        info!(sub_id = %self.id, "attempting to cleanup");
                         if let Err(e) = Self::cleanup(self.id, self.base_path.clone()) {
                             error!("could not handle cleanup: {e}");
                         }
                         return;
                     }
                     let elapsed = start.elapsed();
-
                     self.processing_stats.lock().record(elapsed);
-
                     histogram!("corro.subs.changes.processing.duration.seconds", "sql_hash" => self.hash.clone()).record(elapsed);
-
                     if elapsed >= PROCESSING_WARN_THRESHOLD {
-                        warn!(sub_id = %self.id, "processed {buf_count} changes (very slowly) for subscription in {elapsed:?}");
-                    } else {
-                        debug!(sub_id = %self.id, "processed {buf_count} changes for subscription in {elapsed:?}");
+                        warn!(sub_id = %self.id, "processed {change_count} delta rows (very slowly) in {elapsed:?}");
                     }
-                    buf_count = 0;
-
-                    // reset the deadline
-                    process_changes_deadline
-                        .as_mut()
-                        .reset((Instant::now() + PROCESS_BUFFER_DEADLINE).into());
                 }
                 Branch::PurgeOldChanges(maybe_response_tx) => {
-                    let start = Instant::now();
                     let res = block_in_place(|| Self::purge_old_changes(&mut self.conn));
-
-                    match &res {
-                        Ok(deleted) => {
-                            info!(sub_id = %self.id, "Deleted {deleted} old changes row in {:?}", start.elapsed());
-                        }
-                        Err(e) => {
-                            error!(sub_id = %self.id, "could not delete old changes: {e}");
-                        }
-                    }
-
-                    // Maybe send the result back to the caller
                     if let Some(response_tx) = maybe_response_tx {
                         let _ = response_tx.send(res);
                     }
@@ -1321,39 +1669,13 @@ impl Matcher {
             }
         }
 
-        info!(sub_id = %self.id, "draining changes channel");
-        while let Some(candidates) = self.changes_rx.recv().await {
-            for (table, pks) in candidates {
-                let buffed = buf.entry(table).or_default();
-                for (pk, cl) in pks {
-                    buffed.insert(pk, cl);
-                }
-            }
-        }
-
-        if !buf.is_empty() {
-            info!(sub_id = %self.id, "handling buffered candidates");
-            let start = Instant::now();
-            if let Err(e) = block_in_place(|| self.handle_candidates(&mut state_conn, buf, true)) {
-                error!(sub_id = %self.id, "could not handle final buffered candidates: {e}");
-                if let Err(e) = Self::cleanup(self.id, self.base_path.clone()) {
-                    error!(sub_id = %self.id, "could not handle cleanup: {e}");
-                }
-                return;
-            }
-            let elapsed = start.elapsed();
-            self.processing_stats.lock().record(elapsed);
-            info!(sub_id = %self.id, "handled final buffered candidates in {elapsed:?}");
-        }
-
         if let Err(e) = self.set_status("completed") {
             error!(sub_id = %self.id, "could not set status: {e}");
-        };
-
+        }
         info!(sub_id = %self.id, "matcher loop is done");
     }
 
-    async fn run(mut self, mut state_conn: CrConn, tripwire: Tripwire) -> Result<(), MatcherError> {
+    async fn run(mut self, state_conn: CrConn, tripwire: Tripwire) -> Result<(), MatcherError> {
         info!(sub_id = %self.id, "Running initial query");
 
         self.evt_tx
@@ -1367,6 +1689,9 @@ impl Matcher {
         }
 
         let res = block_in_place(|| {
+            let specs: Vec<_> = self.mat_specs.values().cloned().collect();
+            crate::sub_materialized::init_materialized_tables(&mut self.conn, &state_conn, &specs)?;
+
             let tx = self.conn.transaction()?;
 
             let mut stmt_str = Cmd::Stmt(self.query.clone()).to_string();
@@ -1393,76 +1718,73 @@ impl Matcher {
                 all_cols.join(",")
             ))?;
 
-            info!(sub_id = %self.id, "Starting state conn read transaction for initial query");
-            // this is read transaction up until the end!
-            let state_tx = state_conn.transaction()?;
+            info!(sub_id = %self.id, "Executing initial relational query against materialized subscription tables");
 
             let elapsed = {
                 debug!("select stmt: {stmt_str:?}");
 
-                let mut select = state_tx.prepare(&stmt_str)?;
                 let start = Instant::now();
-                let mut select_rows = {
-                    let _guard = interrupt_deadline_guard(&state_tx, Duration::from_secs(15));
-                    select.query(())?
-                };
-                let elapsed = start.elapsed();
-                info!(sub_id = %self.id, "Initial query done in {elapsed:?}");
-
-                let insert_into = format!(
-                    "INSERT INTO query ({}) VALUES ({}) RETURNING __corro_rowid,{}",
-                    all_cols.join(","),
-                    all_cols
-                        .iter()
-                        .map(|_| "?".to_string())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    query_cols.join(","),
-                );
-                trace!("insert stmt: {insert_into:?}");
-
                 {
-                    let mut insert = tx.prepare(&insert_into)?;
+                    let mut select = tx.prepare(&stmt_str)?;
+                    let mut select_rows = select.query(())?;
+                    let elapsed = start.elapsed();
+                    info!(sub_id = %self.id, "Initial query done in {elapsed:?}");
 
-                    loop {
-                        match select_rows.next() {
-                            Ok(Some(row)) => {
-                                for i in 0..all_cols.len() {
-                                    insert.raw_bind_parameter(
-                                        i + 1,
-                                        SqliteValueRef::from(row.get_ref(i)?),
-                                    )?;
+                    let insert_into = format!(
+                        "INSERT INTO query ({}) VALUES ({}) RETURNING __corro_rowid,{}",
+                        all_cols.join(","),
+                        all_cols
+                            .iter()
+                            .map(|_| "?".to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        query_cols.join(","),
+                    );
+                    trace!("insert stmt: {insert_into:?}");
+
+                    {
+                        let mut insert = tx.prepare(&insert_into)?;
+
+                        loop {
+                            match select_rows.next() {
+                                Ok(Some(row)) => {
+                                    for i in 0..all_cols.len() {
+                                        insert.raw_bind_parameter(
+                                            i + 1,
+                                            SqliteValueRef::from(row.get_ref(i)?),
+                                        )?;
+                                    }
+
+                                    let mut rows = insert.raw_query();
+
+                                    let row = match rows.next()? {
+                                        Some(row) => row,
+                                        None => continue,
+                                    };
+
+                                    let rowid = row.get(0)?;
+                                    let cells = (1..=query_cols.len())
+                                        .map(|i| row.get::<_, SqliteValue>(i))
+                                        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                                    if let Err(e) = self
+                                        .evt_tx
+                                        .blocking_send(QueryEvent::Row(RowId(rowid), cells))
+                                    {
+                                        error!(sub_id = %self.id, "could not send back row: {e}");
+                                        return Err(MatcherError::EventReceiverClosed);
+                                    }
+
+                                    last_rowid = cmp::max(rowid, last_rowid);
                                 }
-
-                                let mut rows = insert.raw_query();
-
-                                let row = match rows.next()? {
-                                    Some(row) => row,
-                                    None => continue,
-                                };
-
-                                let rowid = row.get(0)?;
-                                let cells = (1..=query_cols.len())
-                                    .map(|i| row.get::<_, SqliteValue>(i))
-                                    .collect::<rusqlite::Result<Vec<_>>>()?;
-
-                                if let Err(e) = self
-                                    .evt_tx
-                                    .blocking_send(QueryEvent::Row(RowId(rowid), cells))
-                                {
-                                    error!(sub_id = %self.id, "could not send back row: {e}");
-                                    return Err(MatcherError::EventReceiverClosed);
+                                Ok(None) => {
+                                    info!(sub_id = %self.id, "Done iterating through rows for initial query");
+                                    // done!
+                                    break;
                                 }
-
-                                last_rowid = cmp::max(rowid, last_rowid);
-                            }
-                            Ok(None) => {
-                                info!(sub_id = %self.id, "Done iterating through rows for initial query");
-                                // done!
-                                break;
-                            }
-                            Err(e) => {
-                                return Err(e.into());
+                                Err(e) => {
+                                    return Err(e.into());
+                                }
                             }
                         }
                     }
@@ -1477,7 +1799,7 @@ impl Matcher {
 
                 tx.commit()?;
 
-                elapsed
+                start.elapsed()
             };
 
             self.last_rowid = last_rowid;
@@ -1511,70 +1833,36 @@ impl Matcher {
             }
         };
 
-        block_in_place(|| self.setup(&mut state_conn))?;
+        drop(state_conn);
 
-        self.cmd_loop(state_conn, tripwire).await;
+        self.cmd_loop(tripwire).await;
 
         Ok(())
     }
 
-    fn handle_candidates(
+    fn handle_tx_delta(
         &mut self,
-        state_conn: &mut Connection,
-        candidates: MatchCandidates,
+        delta: &crate::delta::TxDelta,
         skip_send: bool,
     ) -> Result<(), MatcherError> {
-        let mut tables = IndexSet::new();
-
-        if candidates.is_empty() {
+        if !delta
+            .changes
+            .iter()
+            .any(|c| self.mat_specs.contains_key(c.table.as_ref()))
+        {
             return Ok(());
         }
 
-        trace!(
-            "got some candidates! {:?}",
-            candidates.keys().collect::<Vec<_>>()
-        );
-
         let tx = self.conn.transaction()?;
-        for (table, pks) in candidates {
-            let pks = pks
-                .iter()
-                .map(|(pk, _)| unpack_columns(pk))
-                .collect::<Result<Vec<Vec<SqliteValueRef>>, _>>()?;
-
-            let tmp_table_name = format!("temp_{table}");
-            if tables.insert(table.clone()) {
-                // create a temporary table to mix and match the data
-                tx.prepare_cached(
-                    // TODO: cache the statement's string somewhere, it's always the same!
-                    // NOTE: this can't be an actual CREATE TEMP TABLE or it won't be visible
-                    //       from the state db
-                    &format!(
-                        "CREATE TABLE IF NOT EXISTS {tmp_table_name} ({})",
-                        self.pks
-                            .get(table.as_str())
-                            .ok_or_else(|| MatcherError::MissingPrimaryKeys)?
-                            .to_vec()
-                            .join(",")
-                    ),
-                )?
-                .execute(())?;
-            }
-
-            for pks in pks {
-                tx.prepare_cached(&format!(
-                    "INSERT INTO {tmp_table_name} VALUES ({})",
-                    (0..pks.len())
-                        .map(|_i| "coalesce(?, \"\")")
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ))?
-                .execute(params_from_iter(pks))?;
-            }
+        let tables = crate::sub_materialized::apply_delta_to_materialized_tables(
+            &tx,
+            delta,
+            &self.mat_specs,
+        )?;
+        if tables.is_empty() {
+            tx.commit()?;
+            return Ok(());
         }
-        // commit so it is visible to the other db!
-        tx.commit()?;
-        trace!("committed temp pk tables");
 
         let mut query_cols = vec![];
 
@@ -1592,9 +1880,6 @@ impl Matcher {
             query_cols.push(col_name);
         }
 
-        // start a new tx
-        let tx = self.conn.transaction()?;
-
         // ensure drop and recreate
         tx.execute_batch(&format!(
             "CREATE TEMP TABLE IF NOT EXISTS state_results ({})",
@@ -1604,8 +1889,6 @@ impl Matcher {
         let mut new_last_rowid = self.last_rowid;
 
         {
-            // read-only!
-            let state_tx = state_conn.transaction()?;
             let mut tmp_insert_prepped = tx.prepare_cached(&format!(
                 "INSERT INTO state_results VALUES ({})",
                 (0..all_cols.len())
@@ -1626,7 +1909,7 @@ impl Matcher {
 
                 trace!("SELECT SQL: {}", stmt.new_query);
 
-                let mut prepped = state_tx.prepare_cached(&stmt.new_query)?;
+                let mut prepped = tx.prepare_cached(&stmt.new_query)?;
 
                 let col_count = prepped.column_count();
 
@@ -1771,7 +2054,7 @@ impl Matcher {
                 tx.execute_batch("DELETE FROM state_results")?;
 
                 let elapsed = start.elapsed();
-                histogram!("corro.subs.changes.processing.table.duration.seconds", "sql_hash" => self.hash.clone(), "table" => table.0.to_string()).record(elapsed);
+                histogram!("corro.subs.changes.processing.table.duration.seconds", "sql_hash" => self.hash.clone(), "table" => table.clone()).record(elapsed);
             }
 
             // clean up temporary tables immediately
@@ -1791,57 +2074,6 @@ impl Matcher {
 
         Ok(())
     }
-}
-
-fn dump_query_plan(
-    conn: &mut Connection,
-    query: &str,
-    table_name: &str,
-    pks: &[String],
-) -> Result<String, MatcherError> {
-    let tx = conn.transaction()?;
-
-    tx.prepare_cached(&format!(
-        "CREATE TABLE IF NOT EXISTS __corro_sub.temp_{table_name} ({})",
-        pks.join(",")
-    ))?
-    .execute(())?;
-
-    let mut prepped = tx.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
-    let mut rows = prepped.query(())?;
-
-    let mut output = String::new();
-    while let Some(row) = rows.next()? {
-        output.push_str(&row.get::<_, String>("detail")?);
-        output.push('\n');
-    }
-
-    Ok(output)
-}
-
-fn interrupt_deadline_guard(conn: &Connection, dur: Duration) -> DropGuard {
-    let int_handle = conn.get_interrupt_handle();
-    let cancel = CancellationToken::new();
-    tokio::spawn({
-        let cancel = cancel.clone();
-        async move {
-            match tokio::time::sleep(dur)
-                .preemptible(cancel.cancelled())
-                .await
-            {
-                Outcome::Completed(_) => {
-                    warn!("subscription query deadline reached, interrupting!");
-                    int_handle.interrupt();
-                    // no need to send any query event, it should bubble up properly and if not
-                    // then it means the conn was not interrupted in time which is also fine
-                }
-                Outcome::Preempted(_) => {
-                    debug!("deadline was canceled, not interrupting query");
-                }
-            }
-        }
-    });
-    cancel.drop_guard()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2232,7 +2464,7 @@ fn table_to_expr(
                 .collect(),
         ),
         false,
-        QualifiedName::fullname(Name("__corro_sub".into()), Name(format!("temp_{table}"))),
+        QualifiedName::single(Name(format!("temp_{table}"))),
         None,
     );
 
@@ -2501,9 +2733,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use crate::{
-        actor::ActorId,
         agent::migrate,
-        base::CrsqlDbVersion,
         change::row_to_change,
         schema::{apply_schema, parse_sql},
         sqlite::{rusqlite_to_crsqlite, setup_conn, CrConn},
@@ -2839,7 +3069,17 @@ mod tests {
             println!("received end of query");
 
             // insert the second row
-            {
+            let delta = {
+                let mut session = crate::delta::TxSession::start(
+                    &conn,
+                    &[
+                        "consul_services",
+                        "machines",
+                        "machine_versions",
+                        "machine_version_statuses",
+                    ],
+                )
+                .unwrap();
                 let tx = conn.transaction().unwrap();
                 tx.execute_batch(r#"
                 INSERT INTO consul_services (node, id, name, address, port, meta) VALUES ('test-hostname', 'service-3', 'app-prometheus', '127.0.0.1', 1, '{"path": "/1", "machine_id": "m-3"}');
@@ -2850,11 +3090,20 @@ mod tests {
 
                 INSERT INTO machine_version_statuses (machine_id, id, status) VALUES ('m-3', 'mv-3', 'started');
             "#).unwrap();
+                let delta = session.extract_delta(2).unwrap();
+                drop(session);
                 tx.commit().unwrap();
-            }
+                delta
+            };
 
             println!("processing change...");
-            filter_changes_from_db(&matcher, &conn, None, CrsqlDbVersion(2)).unwrap();
+            let _ = subs
+                .0
+                .read()
+                .delta_tx
+                .as_ref()
+                .unwrap()
+                .send(Arc::new(delta));
             println!("processed changes");
 
             let cells = vec![SqliteValue::Text("{\"targets\":[\"127.0.0.1:1\"],\"labels\":{\"__metrics_path__\":\"/1\",\"app\":null,\"vm_account_id\":null,\"instance\":\"m-3\"}}".into())];
@@ -2867,15 +3116,34 @@ mod tests {
             println!("received change");
 
             // delete the first row
-            {
+            let delta = {
+                let mut session = crate::delta::TxSession::start(
+                    &conn,
+                    &[
+                        "consul_services",
+                        "machines",
+                        "machine_versions",
+                        "machine_version_statuses",
+                    ],
+                )
+                .unwrap();
                 let tx = conn.transaction().unwrap();
                 tx.execute_batch(r#"
                         DELETE FROM consul_services where node = 'test-hostname' AND id = 'service-1';
                     "#).unwrap();
+                let delta = session.extract_delta(3).unwrap();
+                drop(session);
                 tx.commit().unwrap();
-            }
+                delta
+            };
 
-            filter_changes_from_db(&matcher, &conn, None, CrsqlDbVersion(3)).unwrap();
+            let _ = subs
+                .0
+                .read()
+                .delta_tx
+                .as_ref()
+                .unwrap()
+                .send(Arc::new(delta));
 
             let cells = vec![SqliteValue::Text("{\"targets\":[\"127.0.0.1:1\"],\"labels\":{\"__metrics_path__\":\"/1\",\"app\":null,\"vm_account_id\":null,\"instance\":\"m-1\"}}".into())];
 
@@ -2889,16 +3157,35 @@ mod tests {
             println!("got change (A)");
 
             // update the second row
-            {
+            let delta = {
+                let mut session = crate::delta::TxSession::start(
+                    &conn,
+                    &[
+                        "consul_services",
+                        "machines",
+                        "machine_versions",
+                        "machine_version_statuses",
+                    ],
+                )
+                .unwrap();
                 let tx = conn.transaction().unwrap();
                 let n = tx.execute(r#"
                         UPDATE consul_services SET address = '127.0.0.2' WHERE node = 'test-hostname' AND id = 'service-3';
                     "#, ()).unwrap();
                 assert_eq!(n, 1);
+                let delta = session.extract_delta(4).unwrap();
+                drop(session);
                 tx.commit().unwrap();
-            }
+                delta
+            };
 
-            filter_changes_from_db(&matcher, &conn, None, CrsqlDbVersion(4)).unwrap();
+            let _ = subs
+                .0
+                .read()
+                .delta_tx
+                .as_ref()
+                .unwrap()
+                .send(Arc::new(delta));
 
             let cells = vec![SqliteValue::Text("{\"targets\":[\"127.0.0.2:1\"],\"labels\":{\"__metrics_path__\":\"/1\",\"app\":null,\"vm_account_id\":null,\"instance\":\"m-3\"}}".into())];
 
@@ -2920,7 +3207,17 @@ mod tests {
 
             let range = 4u32..1000u32;
 
-            {
+            let delta = {
+                let mut session = crate::delta::TxSession::start(
+                    &conn,
+                    &[
+                        "consul_services",
+                        "machines",
+                        "machine_versions",
+                        "machine_version_statuses",
+                    ],
+                )
+                .unwrap();
                 let tx = conn.transaction().unwrap();
 
                 for n in range.clone() {
@@ -2954,10 +3251,19 @@ mod tests {
                         INSERT INTO machine_version_statuses (machine_id, id, status) VALUES (?, ?, 'started');", params![machine_id, mv]).unwrap();
                 }
 
+                let delta = session.extract_delta(5).unwrap();
+                drop(session);
                 tx.commit().unwrap();
-            }
+                delta
+            };
 
-            filter_changes_from_db(&matcher, &conn, None, CrsqlDbVersion(5)).unwrap();
+            let _ = subs
+                .0
+                .read()
+                .delta_tx
+                .as_ref()
+                .unwrap()
+                .send(Arc::new(delta));
 
             let start = Instant::now();
             for _ in range {
@@ -3013,7 +3319,7 @@ mod tests {
 
         let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
         // restore subscription
-        let matcher_id = {
+        let (matcher_id, _rx) = {
             let (matcher, created) = subs
                 .restore(id, &subscriptions_path, &schema, &pool, tripwire.clone())
                 .unwrap();
@@ -3063,7 +3369,17 @@ mod tests {
             assert_eq!(rows_count, 997);
             assert_eq!(eoq_change_id, Some(Some(ChangeId(999))));
 
-            {
+            let delta = {
+                let mut session = crate::delta::TxSession::start(
+                    &conn,
+                    &[
+                        "consul_services",
+                        "machines",
+                        "machine_versions",
+                        "machine_version_statuses",
+                    ],
+                )
+                .unwrap();
                 let tx = conn.transaction().unwrap();
                 tx.execute_batch(
                     r#"
@@ -3071,9 +3387,18 @@ mod tests {
                     "#,
                 )
                 .unwrap();
+                let delta = session.extract_delta(6).unwrap();
+                drop(session);
                 tx.commit().unwrap();
-            }
-            filter_changes_from_db(&matcher, &conn, None, CrsqlDbVersion(6)).unwrap();
+                delta
+            };
+            let _ = subs
+                .0
+                .read()
+                .delta_tx
+                .as_ref()
+                .unwrap()
+                .send(Arc::new(delta));
             println!("waiting for a change (A)");
 
             let cells = vec![SqliteValue::Text("{\"targets\":[\"127.0.0.2:1\"],\"labels\":{\"__metrics_path__\":\"/1\",\"app\":null,\"vm_account_id\":null,\"instance\":\"m-3\"}}".into())];
@@ -3085,11 +3410,21 @@ mod tests {
 
             assert!(rx.try_recv().is_err());
 
-            {
+            let delta = {
+                let mut session = crate::delta::TxSession::start(
+                    &conn,
+                    &[
+                        "consul_services",
+                        "machines",
+                        "machine_versions",
+                        "machine_version_statuses",
+                    ],
+                )
+                .unwrap();
                 let tx = conn.transaction().unwrap();
                 for n in 1001..=1005 {
                     tx.execute_batch(format!(r#"
-                        INSERT INTO consul_services (node, id, name, address, port, meta) VALUES ('test-hostname', 'service-{n}', 'app-prometheus', '127.0.0.{n}', 1, '{{"path": "/1", "machine_id": "m-{n}"}}');
+                        INSERT INTO consul_services (node, id, name, address, port, meta) VALUES ('test-hostname', 'service-{n}', 'app-prometheus', '127.0.0.{n}', 1, '{{ "path": "/1", "machine_id": "m-{n}" }}');
 
                         INSERT INTO machines (id, machine_version_id) VALUES ('m-{n}', 'mv-{n}');
 
@@ -3098,19 +3433,38 @@ mod tests {
                         INSERT INTO machine_version_statuses (machine_id, id, status) VALUES ('m-{n}', 'mv-{n}', 'started');
                     "#).as_str()).unwrap();
                 }
+                let delta = session.extract_delta(7).unwrap();
+                drop(session);
                 tx.commit().unwrap();
-            }
-            filter_changes_from_db(&matcher, &conn, None, CrsqlDbVersion(7)).unwrap();
+                delta
+            };
+            let _ = subs
+                .0
+                .read()
+                .delta_tx
+                .as_ref()
+                .unwrap()
+                .send(Arc::new(delta));
 
             // initiate shutdown
             tripwire_tx.send(()).await.ok();
             tripwire_worker.await;
 
-            {
+            let delta = {
+                let mut session = crate::delta::TxSession::start(
+                    &conn,
+                    &[
+                        "consul_services",
+                        "machines",
+                        "machine_versions",
+                        "machine_version_statuses",
+                    ],
+                )
+                .unwrap();
                 let tx = conn.transaction().unwrap();
                 for n in 1006..=1010 {
                     tx.execute_batch(format!(r#"
-                        INSERT INTO consul_services (node, id, name, address, port, meta) VALUES ('test-hostname', 'service-{n}', 'app-prometheus', '127.0.0.{n}', 1, '{{"path": "/1", "machine_id": "m-{n}"}}');
+                        INSERT INTO consul_services (node, id, name, address, port, meta) VALUES ('test-hostname', 'service-{n}', 'app-prometheus', '127.0.0.{n}', 1, '{{ "path": "/1", "machine_id": "m-{n}" }}');
 
                         INSERT INTO machines (id, machine_version_id) VALUES ('m-{n}', 'mv-{n}');
 
@@ -3119,14 +3473,23 @@ mod tests {
                         INSERT INTO machine_version_statuses (machine_id, id, status) VALUES ('m-{n}', 'mv-{n}', 'started');
                     "#).as_str()).unwrap();
                 }
+                let delta = session.extract_delta(8).unwrap();
+                drop(session);
                 tx.commit().unwrap();
-            }
-            filter_changes_from_db(&matcher, &conn, None, CrsqlDbVersion(8)).unwrap();
+                delta
+            };
+            let _ = subs
+                .0
+                .read()
+                .delta_tx
+                .as_ref()
+                .unwrap()
+                .send(Arc::new(delta));
 
-            matcher_id
+            (matcher_id, rx)
         };
 
-        subs.drop_handles().await;
+        let _handle = subs.remove(&id);
         wait_for_all_pending_handles().await;
         info!("tripwire worker finished");
 
@@ -3176,29 +3539,5 @@ mod tests {
             let res = subs.restore(id, &subscriptions_path, &schema, &pool, tripwire.clone());
             assert!(res.is_err());
         }
-    }
-
-    fn filter_changes_from_db(
-        matcher: &MatcherHandle,
-        state_conn: &Connection,
-        actor_id: Option<ActorId>,
-        db_version: CrsqlDbVersion,
-    ) -> rusqlite::Result<()> {
-        let mut candidates = MatchCandidates::new();
-
-        let mut prepped = state_conn.prepare_cached(r#"SELECT "table", pk, cid, val, col_version, db_version, seq, site_id, cl  FROM crsql_changes WHERE site_id = COALESCE(?, crsql_site_id()) AND db_version = ? ORDER BY seq ASC"#)?;
-        let rows = prepped
-            .query_map(params![actor_id, db_version], row_to_change)
-            .unwrap();
-
-        for row in rows {
-            let change = row?;
-            matcher.filter_matchable_change(&mut candidates, (&change).into());
-        }
-
-        if let Err(e) = matcher.inner.changes_tx.try_send(candidates) {
-            error!(sub_id = %matcher.inner.id, "could not send candidates to matcher: {e}");
-        }
-        Ok(())
     }
 }

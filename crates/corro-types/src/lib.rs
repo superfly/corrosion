@@ -8,6 +8,7 @@ pub mod change;
 pub mod channel;
 pub mod compress;
 pub mod config;
+pub mod delta;
 pub mod gauge;
 pub mod members;
 pub mod metrics_tracker;
@@ -20,3 +21,6 @@ pub mod updates;
 pub mod vtab;
 
 pub use corro_base_types as base;
+pub mod sub_compiler;
+pub mod sub_matcher;
+pub mod sub_materialized;

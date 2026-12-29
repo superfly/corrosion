@@ -130,6 +130,7 @@ pub struct AgentInner {
     limits: Limits,
     subs_manager: SubsManager,
     updates_manager: UpdatesManager,
+    tx_deltas: tokio::sync::broadcast::Sender<Arc<crate::delta::TxDelta>>,
     fatal_issue: Arc<OnceLock<String>>,
     shutdown_token: CancellationToken,
 }
@@ -141,6 +142,8 @@ pub struct Limits {
 
 impl Agent {
     pub fn new(config: AgentConfig) -> Self {
+        let (tx_deltas, _) = tokio::sync::broadcast::channel(4096);
+        config.subs_manager.set_delta_tx(tx_deltas.clone());
         let broadcaster = match config.config.load().gossip.broadcast.method() {
             BroadcastMethod::Gossip => Broadcaster::Gossip(config.tx_bcast.clone()),
             BroadcastMethod::Plumtree => Broadcaster::Plumtree(config.tx_plumtree.clone()),
@@ -174,6 +177,7 @@ impl Agent {
             },
             subs_manager: config.subs_manager,
             updates_manager: config.updates_manager,
+            tx_deltas,
             fatal_issue: config.fatal_issue,
             shutdown_token: config.shutdown_token,
         }))
@@ -322,6 +326,10 @@ impl Agent {
 
     pub fn updates_manager(&self) -> &UpdatesManager {
         &self.0.updates_manager
+    }
+
+    pub fn tx_deltas(&self) -> &tokio::sync::broadcast::Sender<Arc<crate::delta::TxDelta>> {
+        &self.0.tx_deltas
     }
 
     pub fn fatal_issue(&self) -> Option<&str> {

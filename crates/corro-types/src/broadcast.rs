@@ -996,7 +996,6 @@ pub async fn broadcast_changes(
                         last_seq,
                         ts,
                     };
-                    match_changes(agent.subs_manager(), &changeset, db_version);
                     match_changes(agent.updates_manager(), &changeset, db_version);
 
                     assert_sometimes!(true, "Corrosion broadcasts changes");
