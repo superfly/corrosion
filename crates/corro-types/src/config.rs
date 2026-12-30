@@ -504,7 +504,7 @@ pub struct PerfConfig {
     #[serde(default = "default_plumtree_send_queue")]
     pub plumtree_send_queue_len: usize,
     // How many ms corrosion will wait before proceeding to apply a batch of changes
-    // We wait either for apply_queue_timeout or untill at least apply_queue_min_batch_size changes accumulate
+    // We wait either for apply_queue_timeout or until at least apply_queue_min_batch_size changes accumulate
     #[serde(default = "default_apply_timeout")]
     pub apply_queue_timeout: usize,
     // Minimum amount of changes corrosion will try to apply at once in the same transaction

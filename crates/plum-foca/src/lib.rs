@@ -927,7 +927,7 @@ impl<I: MessageId<NodeId = N>, P: Payload<MessageId = I, NodeId = N>, N: NodeId,
                     }),
                 );
             }
-            // supress prunes for a recently grafted peers
+            // suppress prunes for a recently grafted peer
             self.prune_throttle
                 .record(send_to, rt.now(), Duration::from_secs(3 * 60));
 
@@ -1158,7 +1158,7 @@ impl<I: MessageId<NodeId = N>, P: Payload<MessageId = I, NodeId = N>, N: NodeId,
     /// Ring neighbors are always eager. Remaining eager slots are split across
     /// near, mid, and far RTT bucket. Locked peers count toward the bucket targets.
     ///
-    /// todo: maybe re-implement rebalance so we don't clear exisiting eager/lazy peers.
+    /// todo: maybe re-implement rebalance so we don't clear existing eager/lazy peers.
     fn rebalance(&mut self, rt: &mut impl Runtime<I, P, N>) {
         rt.notify(Notification::Rebalance);
 

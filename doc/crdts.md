@@ -81,7 +81,7 @@ So what happened here?  Well, let's see what these values mean:
 - `cid` and `val` :: the column id of the change, along with its new value
 - `col_version` :: an incremented counter for each column.  Whenever a change is applied to a column, this counter is incremented.
 - `db_version` :: an overall database version.  With each _transaction_ this counter is incremented.  So you can see that the two column changes for `meow` are both on `db_version = 1`, and it gets incremented to `db_version = 2` when we insert `woof`.
-- `cl` :: this is the "causal length", which indicates whether the row is still present or was deleted.  I had to do some digging to learn about this, but essentially it indicates the number of operations that causally (i.e. in relationship to) preceeded a given change.  De-facto I don't think this value is currently used (at least not in our use-cases, but please correct me on that).
+- `cl` :: this is the "causal length", which indicates whether the row is still present or was deleted.  I had to do some digging to learn about this, but essentially it indicates the number of operations that causally (i.e. in relationship to) preceded a given change.  De-facto I don't think this value is currently used (at least not in our use-cases, but please correct me on that).
 - `seq` :: the order of changes in a larger transaction, making sure to apply a big insertion in the same order on each node.  When merging multiple changes we make sure to remove redundant sequences.
 
 Ok so far so good.  But let's setup a second node/ database and insert the crsql changes there:
@@ -236,7 +236,7 @@ The machine remains started!  Which is good.  We don't want nodes disagreeing wi
 
 The order in which crsql checks for which value is "larger" is: `col_version`, followed by the `value` of the change, and finally the `site_id` (so essentially randomly picking one because the `site_id` is a random data).
 
-In our example you can see that both the `status = started` and `status = destroyed` changes had a `col_version = 2`, so that comparison is out.  What about the value?  Sqlite provides a `max` function which uses lexographic ordering to determine which string is "bigger".  `destroyed` comes before `started` and so `started` is "bigger":
+In our example you can see that both the `status = started` and `status = destroyed` changes had a `col_version = 2`, so that comparison is out.  What about the value?  Sqlite provides a `max` function which uses lexicographic ordering to determine which string is "bigger".  `destroyed` comes before `started` and so `started` is "bigger":
 
 ```
 sqlite> select max('started', 'destroyed');

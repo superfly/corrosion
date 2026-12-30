@@ -196,7 +196,7 @@ pub enum SchemaError {
 pub enum ConstrainedSchemaError {
     #[error("unique indexes are not supported: {0}")]
     UniqueIndex(String),
-    #[error("table as select arenot supported: {0}")]
+    #[error("table as select are not supported: {0}")]
     TableAsSelect(Box<Cmd>),
     #[error("not nullable column '{name}' on table '{tbl_name}' needs a default value for forward schema compatibility")]
     NotNullableColumnNeedsDefault { tbl_name: String, name: String },

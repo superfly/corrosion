@@ -542,7 +542,7 @@ impl CorrosionPooledClient {
     async fn handle_success(&self, generation: u64) {
         let mut inner = self.inner.write().await;
 
-        // Even though the call was successul, another failed call has advanced the client already.
+        // Even though the call was successful, another failed call has advanced the client already.
         if inner.generation != generation {
             return;
         }

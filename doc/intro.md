@@ -10,4 +10,4 @@
 - Subscribe to SQL queries
 - QUIC peer-to-peer
 - SWIM cluster formation
-- Fast, gossip-based, updates dissimination
+- Fast, gossip-based, updates dissemination

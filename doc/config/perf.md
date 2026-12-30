@@ -14,7 +14,7 @@ If a channel fills up, the affected sender will either block (slowing the produc
 
 | Field | Default | Channel name (in metrics) | What it carries |
 | --- | --- | --- | --- |
-| `apply_channel_len` | `2048` | `apply` | Fully-buffered versions that should to be processed. |
+| `apply_channel_len` | `2048` | `apply` | Fully-buffered versions that should be processed. |
 | `changes_channel_len` | `1024` | `changes` | Inbound changes received from peers (broadcasts and syncs) waiting to be processed. |
 | `bcast_channel_len` | `512` | `bcast` | Local writes waiting to be broadcast out to peers. |
 | `clearbuf_channel_len` | `512` | `clear_buf` | Fully-processed buffered version ranges that should be cleaned up. |

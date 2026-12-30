@@ -165,7 +165,7 @@ impl Members {
             self.by_addr.remove(&actor.addr());
             return if removed {
                 info!(
-                    "Removing member, {actor_id:?} has member_id {:?} but and our member_id is {:?}",
+                    "Removing member, {actor_id:?} has member_id {:?} but our member_id is {:?}",
                     actor.member_id(),
                     self.member_id
                 );

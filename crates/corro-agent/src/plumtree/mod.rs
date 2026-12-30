@@ -549,11 +549,11 @@ pub async fn plumtree_loop(
                     addr: _,
                     ring,
                 } => {
-                    info!("plumtree: receieved member up: {actor_id}, ring: {ring:?}");
+                    info!("plumtree: received member up: {actor_id}, ring: {ring:?}");
                     state.peer_up(actor_id, Some(RttInfo { ring }), &mut rt);
                 }
                 PlumtreeUpdates::MemberDown(actor_id) => {
-                    info!("plumtree: receieved member down: {actor_id}");
+                    info!("plumtree: received member down: {actor_id}");
                     state.peer_down(&actor_id, &mut rt);
                 }
             },
