@@ -19,7 +19,7 @@ use tokio::{
 use tracing::{debug, error, info};
 use tripwire::Tripwire;
 
-/// Subscibes to a set of corrosion nodes and continously queries them!
+/// Subscribes to a set of corrosion nodes and continuously queries them!
 #[derive(Parser)]
 pub(crate) struct App {
     /// Set the config file path

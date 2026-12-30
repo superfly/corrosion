@@ -486,7 +486,7 @@ where
     }
 }
 
-/// `LinesBytesCodec` used to to split up bytes into lines.
+/// `LinesBytesCodec` used to split up bytes into lines.
 /// It uses the `\n` character as the line delimiter.
 pub struct LinesBytesCodec {
     // Stored index of the next index to examine for a `\n` character.

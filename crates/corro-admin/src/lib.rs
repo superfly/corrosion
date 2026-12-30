@@ -565,7 +565,7 @@ async fn handle_conn(
                                                     Ok(serde_json::json!({"current": {"db_version": db_version, "last_seq": last_seq}}))
                                                 },
                                                 Ok(_) => {
-                                                    Ok(serde_json::Value::String("cleared or unkown".into()))
+                                                    Ok(serde_json::Value::String("cleared or unknown".into()))
                                                 }
                                                 Err(e) => {
                                                     Err(e)

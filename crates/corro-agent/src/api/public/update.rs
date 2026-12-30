@@ -175,7 +175,7 @@ fn make_query_event_bytes(
         let mut writer = buf.writer();
         serde_json::to_writer(&mut writer, query_evt)?;
 
-        // NOTE: I think that's infaillible...
+        // NOTE: I think that's infallible...
         writer
             .write_all(b"\n")
             .expect("could not write new line to BytesMut Writer");

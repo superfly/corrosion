@@ -165,7 +165,7 @@ If your client cannot process rows / changes fast enough, it should buffer them 
 
 ## Reconnections and retries
 
-It is encouraged to provide a seamless experience in the event of network errors. By storing the subscription ID and the last obversed change ID, it should be possible to resume subscriptions.
+It is encouraged to provide a seamless experience in the event of network errors. By storing the subscription ID and the last observed change ID, it should be possible to resume subscriptions.
 
 Retrying in a loop w/ a backoff is encouraged, as long as the client gives up after a while and return an error actionable by programs or users.
 
@@ -183,4 +183,4 @@ In many cases, it may not be necessary to store each row's cells and instead jus
 
 Root-level ORDER BY won't be honored for changes. Meaning new rows will be out of order relative to previously returned rows. Ordering is only kept for a full set of changes (equivalent to creating a transaction).
 
-"Inner" ordering should work just fine as each query result is re-computed when there are changes. That means if you have a a subquery in your query, its ordering will be honored.
+"Inner" ordering should work just fine as each query result is re-computed when there are changes. That means if you have a subquery in your query, its ordering will be honored.

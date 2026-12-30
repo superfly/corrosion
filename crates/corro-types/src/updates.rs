@@ -132,7 +132,7 @@ impl Handle for UpdateHandle {
     fn get_counter(&self, table: &str) -> &HandleMetrics {
         // this should not happen
         if table != self.inner.name {
-            warn!(update_tbl = %self.inner.name, "udpates handle get_counter method called for wrong table : {table}! This shouldn't happen!")
+            warn!(update_tbl = %self.inner.name, "updates handle get_counter method called for wrong table : {table}! This shouldn't happen!")
         }
         &self.inner.counters
     }

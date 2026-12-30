@@ -122,7 +122,7 @@ fn make_query_event_bytes(
         let mut writer = buf.writer();
         serde_json::to_writer(&mut writer, query_evt)?;
 
-        // NOTE: I think that's infaillible...
+        // NOTE: I think that's infallible...
         writer
             .write_all(b"\n")
             .expect("could not write new line to BytesMut Writer");
@@ -349,7 +349,7 @@ fn error_to_query_event_bytes<E: ToCompactString>(buf: &mut BytesMut, e: E) -> B
         serde_json::to_writer(&mut writer, &QueryEvent::Error(e.to_compact_string()))
             .expect("could not write QueryEvent::Error to buffer");
 
-        // NOTE: I think that's infaillible...
+        // NOTE: I think that's infallible...
         writer
             .write_all(b"\n")
             .expect("could not write new line to BytesMut Writer");
@@ -530,7 +530,7 @@ pub async fn catch_up_sub(
 
             if change_id >= min_change_id {
                 // missed some updates!
-                info!(sub_id = %matcher.id(), "attempt #{} to catch up subcription from change id: {change_id:?} (last: {last_change_id:?})", i+1);
+                info!(sub_id = %matcher.id(), "attempt #{} to catch up subscription from change id: {change_id:?} (last: {last_change_id:?})", i+1);
 
                 let res = catch_up_sub_from(&matcher, &evt_tx, Some(last_change_id)).await;
 
@@ -752,7 +752,7 @@ async fn forward_sub_to_sender(
                         return;
                     },
                     Err(RecvError::Closed) => {
-                        info!(sub_id = %handle.id(), "events subcription ran out");
+                        info!(sub_id = %handle.id(), "events subscription ran out");
                         return;
                     },
                 }

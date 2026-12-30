@@ -231,7 +231,7 @@ impl Identity for Actor {
     }
 
     // And by implementing `renew` we enable automatic rejoining:
-    // when another member declares us as down, Foca immediatelly
+    // when another member declares us as down, Foca immediately
     // switches to this new identity and rejoins the cluster for us
     fn renew(&self) -> Option<Self> {
         Some(Self {

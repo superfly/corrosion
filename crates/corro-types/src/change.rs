@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn test_change_chunker() {
-        // empty interator
+        // empty iterator
         let mut chunker = ChunkedChanges::new(vec![].into_iter(), CrsqlSeq(0), CrsqlSeq(100), 50);
 
         assert_eq!(

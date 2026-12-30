@@ -535,7 +535,7 @@ fn wal_checkpoint(conn: &rusqlite::Connection, timeout: u64) -> eyre::Result<()>
 }
 
 /// If the number of unused free pages is above the provided limit,
-/// This function continously runs an incremental_vacuum
+/// This function continuously runs an incremental_vacuum
 /// until it is below the limit
 ///
 async fn vacuum_db(pool: &SplitPool, lim: u64) -> eyre::Result<()> {
@@ -1137,7 +1137,7 @@ pub async fn handle_changes(
                 .record(recv_lag.as_secs_f64());
         }
 
-        // If we need to drop an old change, drop it from the seen cache aswell
+        // If we need to drop an old change, drop it from the seen cache as well
         while let Some(dropped_change) = state.maybe_drop_old_change() {
             for v in dropped_change.versions() {
                 if let Entry::Occupied(mut entry) = seen.entry((dropped_change.actor_id, v)) {
@@ -1357,7 +1357,7 @@ mod tests {
             let _conn = agent.pool().write_normal().await?;
 
             // queue size is very small - only three changes
-            // 10-6 are stuck proecessing because we hold the write conn
+            // 10-6 are stuck processing because we hold the write conn
             // next two versions, 3-5, enter the queue
             // last version 2-1, displace 4 and 5 from the queue and
             // they never get processed

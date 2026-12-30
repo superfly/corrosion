@@ -144,7 +144,7 @@ fn extract_array_elements(
     }
 
     debug!(
-        "extracted elements: {elements:?} from input: {input}, lenght: {}",
+        "extracted elements: {elements:?} from input: {input}, length: {}",
         elements.len()
     );
     Ok(elements)

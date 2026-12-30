@@ -563,7 +563,7 @@ pub async fn apply_fully_buffered_changes_loop(
                     warn!(%actor_id, %version, "did not apply buffered changes");
                 }
                 Ok(true) => {
-                    debug!(%actor_id, %version, "succesfully applied buffered changes");
+                    debug!(%actor_id, %version, "successfully applied buffered changes");
                     histogram!("corro.agent.changes.processing.time.seconds", "source" => "buffered")
                         .record(elapsed.as_secs_f64());
                 }
@@ -1413,7 +1413,7 @@ pub async fn process_multiple_changes(
 
         let elapsed = sub_start.elapsed();
         if elapsed >= PROCESSING_WARN_THRESHOLD {
-            warn!("process_multiple_changes: commiting transaction took too long - {elapsed:?}");
+            warn!("process_multiple_changes: committing transaction took too long - {elapsed:?}");
         }
 
         for (_, booked_write) in booked_writes {

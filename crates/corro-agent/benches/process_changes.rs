@@ -23,7 +23,7 @@ use corro_agent::{
     api::public::{api_v1_transactions, TimeoutParams},
 };
 
-/// Configuration for a benchark run
+/// Configuration for a benchmark run
 struct BenchConfig {
     /// Seed for the random number generator
     rng_seed: u64,
