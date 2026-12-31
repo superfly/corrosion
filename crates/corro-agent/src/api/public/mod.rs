@@ -180,6 +180,10 @@ where
 {
     let mut prepped = tx.prepare(stmt.query())?;
 
+    if prepped.column_count() > 0 {
+        return Err(rusqlite::Error::ExecuteReturnedResults);
+    }
+
     match stmt {
         Statement::Simple(_)
         | Statement::Verbose {
@@ -831,6 +835,24 @@ mod tests {
                 assert!(error.contains("offset"), "{error}");
             }
             other => panic!("expected sql input error, got {other:?}"),
+        }
+
+        let (status_code, body) = api_v1_transactions(
+            Extension(agent.clone()),
+            axum::extract::Query(TimeoutParams { timeout: None }),
+            axum::Json(vec![
+                Statement::Simple("insert into tests (id, text) values (2, 'b')".into()),
+                Statement::Simple("select * from tests where id = 'nonexistent'".into()),
+            ]),
+        )
+        .await;
+
+        assert_eq!(status_code, StatusCode::BAD_REQUEST, "{body:?}");
+        match &body.0.results[..] {
+            [ExecResult::Error { error }] => {
+                assert!(error.contains("returned results"), "{error}");
+            }
+            other => panic!("expected execute returned results error, got {other:?}"),
         }
 
         Ok(())
