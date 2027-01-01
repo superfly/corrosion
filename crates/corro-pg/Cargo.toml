@@ -44,7 +44,6 @@ regex = "1.13.1"
 corro-tests = { path = "../corro-tests" }
 tokio-postgres = { version = "0.7.18" }
 tracing-subscriber = { workspace = true }
-tracing-test.workspace = true
 camino = { workspace = true }
 tokio-postgres-rustls = "0.13.0"
 rcgen = { workspace = true }

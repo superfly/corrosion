@@ -646,7 +646,13 @@ impl Transport {
     }
 }
 
-const NO_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0);
+/// QUIC application error codes, used for CONNECTION_CLOSE and for
+/// STOP_SENDING / RESET_STREAM on individual streams.
+pub(crate) const NO_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0);
+/// Stream refused because we're over capacity.
+pub(crate) const STREAM_OVERLOADED: quinn::VarInt = quinn::VarInt::from_u32(1);
+/// Stream stopped because the peer didn't send in time.
+pub(crate) const STREAM_TIMED_OUT: quinn::VarInt = quinn::VarInt::from_u32(2);
 
 async fn bind_client_pool(
     config: &GossipConfig,

@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicU64;
+use std::{sync::atomic::AtomicU64, time::Duration};
 
 use corro_types::{
     agent::Agent,
@@ -11,25 +11,35 @@ use corro_types::{
 use metrics::counter;
 use plum_foca::{GossipMsg, Payload};
 use speedy::Readable;
-use tokio::sync::{mpsc::error::TrySendError, Semaphore};
+use tokio::{
+    sync::{mpsc::error::TrySendError, Semaphore},
+    time::{timeout_at, Instant},
+};
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 use tracing::{debug, error, trace, warn};
 use tripwire::Tripwire;
 
-use crate::agent::util::should_log_pow_10;
+use crate::{
+    agent::util::should_log_pow_10,
+    transport::{STREAM_OVERLOADED, STREAM_TIMED_OUT},
+};
 
 static LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
 static DROP_LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REJECT_LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Max uni streams being processed at once, across all connections.
 /// Streams arriving at the cap are stopped instead of queued.
 const MAX_INFLIGHT_UNI_STREAMS: usize = 2_000;
 static UNI_STREAM_PERMITS: Semaphore = Semaphore::const_new(MAX_INFLIGHT_UNI_STREAMS);
 
-/// Application error code sent with STOP_SENDING when we're over capacity.
-const UNI_STREAM_OVERLOADED: quinn::VarInt = quinn::VarInt::from_u32(1);
+/// Max time a uni stream may take to be fully received. Unlike bi streams
+/// this is a deadline for the whole stream, not per frame: senders write a
+/// single chunk and finish, and a per-frame timeout would let a peer keep
+/// its permit forever by sending a small frame every few seconds.
+const UNI_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Spawn a task that accepts unidirectional broadcast streams, then
 /// spawns another task for each incoming stream to handle.
@@ -71,7 +81,7 @@ pub fn spawn_unipayload_handler(tripwire: &Tripwire, conn: &quinn::Connection, a
                                 "too many in-flight uni streams ({MAX_INFLIGHT_UNI_STREAMS}), stopping stream (log count: {n})"
                             );
                         }
-                        let _ = rx.stop(UNI_STREAM_OVERLOADED);
+                        let _ = rx.stop(STREAM_OVERLOADED);
                         continue;
                     }
                 };
@@ -100,8 +110,21 @@ pub fn spawn_unipayload_handler(tripwire: &Tripwire, conn: &quinn::Connection, a
 
                         let mut changes: Vec<(ChangeV1, ChangeSource, Option<BroadcastV1>)> =
                             vec![];
+                        let deadline = Instant::now() + UNI_STREAM_READ_TIMEOUT;
                         loop {
-                            match StreamExt::next(&mut framed).await {
+                            let next = match timeout_at(deadline, StreamExt::next(&mut framed))
+                                .await
+                            {
+                                Ok(next) => next,
+                                Err(_) => {
+                                    if let Some(n) = should_log_pow_10(&TIMEOUT_LOG_COUNTER) {
+                                        warn!(%remote_addr, "timed out receiving unidirectional stream (log count: {n})");
+                                    }
+                                    let _ = framed.get_mut().stop(STREAM_TIMED_OUT);
+                                    return;
+                                }
+                            };
+                            match next {
                                 Some(Ok(b)) => {
                                     counter!("corro.peer.stream.bytes.recv.total", "type" => "uni")
                                         .increment(b.len() as u64);

@@ -17,7 +17,6 @@ steps:
     agents:
       queue: "high-concurrency"
     env:
-      ANTITHESIS_REGISTRY_PASSWORD: "$ANTITHESIS_REGISTRY_PASSWORD"
       ANTITHESIS_REGISTRY: "$ANTITHESIS_REGISTRY"
 
   - label: "🔨 Build Config"
